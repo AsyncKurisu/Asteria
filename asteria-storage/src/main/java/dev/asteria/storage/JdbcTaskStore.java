@@ -1,0 +1,1535 @@
+package dev.asteria.storage;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import dev.asteria.common.json.Json;
+import dev.asteria.storage.retry.RetryPolicy;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import javax.sql.DataSource;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.function.Consumer;
+import java.util.function.Function;
+
+/** Ordinary-task persistence. Network calls never run inside these transactions. */
+public final class JdbcTaskStore {
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate transaction;
+    private final String brokerId;
+    private final JdbcBucketStore buckets;
+    private final TaskAttemptRepository attempts;
+    private final TaskStateMachine stateMachine = new TaskStateMachine();
+    private final java.util.function.DoubleSupplier jitter;
+    private final Duration leaseDuration;
+    private BucketWriteGuard guard;
+    private BucketAuthorization authorization;
+    private BrokerSession session;
+    private volatile java.util.function.BooleanSupplier permitted = () -> true;
+
+    public JdbcTaskStore(DataSource source, String brokerId) {
+        this(source, brokerId, () -> java.util.concurrent.ThreadLocalRandom.current().nextDouble());
+    }
+
+    /** Supplies a jitter source for reproducible retry decisions; sampled only for admitted retries. */
+    public JdbcTaskStore(DataSource source, String brokerId, java.util.function.DoubleSupplier jitter) {
+        this(source, brokerId, jitter, Duration.ofSeconds(30));
+    }
+
+    public JdbcTaskStore(DataSource source, String brokerId, Duration leaseDuration) {
+        this(source, brokerId, () -> java.util.concurrent.ThreadLocalRandom.current().nextDouble(), leaseDuration);
+    }
+
+    /** Configures database-time allocation and renewal duration. */
+    public JdbcTaskStore(DataSource source, String brokerId, java.util.function.DoubleSupplier jitter,
+                         Duration leaseDuration) {
+        if (brokerId == null || brokerId.isBlank()) {
+            throw new IllegalArgumentException("Stable Broker ID required");
+        }
+        this.brokerId = brokerId;
+        this.jitter = Objects.requireNonNull(jitter, "Jitter source required");
+        try {
+            if (leaseDuration == null || leaseDuration.toMillis() < 1) {
+                throw new IllegalArgumentException("Positive millisecond lease duration required");
+            }
+        } catch (ArithmeticException overflow) {
+            throw new IllegalArgumentException("Lease duration exceeds millisecond range", overflow);
+        }
+        this.leaseDuration = leaseDuration;
+        buckets = new JdbcBucketStore(source);
+        attempts = new TaskAttemptRepository(source);
+        jdbc = new JdbcTemplate(source);
+        jdbc.setQueryTimeout(5);
+        transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
+        transaction.setTimeout(10);
+    }
+
+    /** Creates a production store bound to an explicit Broker session and grant source. */
+    public JdbcTaskStore(DataSource source, BrokerSession session, BucketAuthorization authorization,
+                         Duration leaseDuration) {
+        this(source, session, authorization, () -> java.util.concurrent.ThreadLocalRandom.current().nextDouble(),
+                leaseDuration);
+    }
+
+    public JdbcTaskStore(DataSource source, BrokerSession session, BucketAuthorization authorization,
+                         java.util.function.DoubleSupplier jitter, Duration leaseDuration) {
+        this(source, Objects.requireNonNull(session, "Broker session required").getBrokerId(), jitter, leaseDuration);
+        this.session = session;
+        this.authorization = Objects.requireNonNull(authorization, "Bucket authorization required");
+        this.guard = new BucketWriteGuard(source, session, authorization);
+    }
+
+    private BucketWriteGuard writeGuard() {
+        if (guard == null || !permitted.getAsBoolean()) {
+            throw new BrokerFencedException("Store has no Broker session or Bucket authorization");
+        }
+        return guard;
+    }
+
+    private <T> T sessionWrite(java.util.function.Supplier<T> operation) {
+        return transaction.execute(status -> {
+            BucketWriteGuard current = writeGuard();
+            current.requireSession();
+            T result = operation.get();
+            current.finishSession();
+            return result;
+        });
+    }
+
+    public void permitWhile(java.util.function.BooleanSupplier permitted) {
+        this.permitted = Objects.requireNonNull(permitted);
+    }
+
+    public String createWorkflow(String name, String description, Instant now) {
+        if (name == null || name.isBlank() || name.length() > 255) {
+            throw new IllegalArgumentException("Workflow name must contain 1..255 characters");
+        }
+        String id = UUID.randomUUID().toString();
+        sessionWrite(() -> jdbc.update("INSERT INTO ast_workflows(id,name,description,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?)",
+                id, name, description, now.toEpochMilli(), now.toEpochMilli()));
+        return id;
+    }
+
+    public WorkflowData getWorkflow(String id) {
+        List<WorkflowData> rows = jdbc.query("""
+                SELECT w.*, r.configuration FROM ast_workflows w LEFT JOIN ast_workflow_revisions r
+                  ON r.workflow_id=w.id AND r.revision=w.published_revision WHERE w.id=?
+                """, (rs, row) -> new WorkflowData(rs.getString("id"), rs.getString("name"),
+                rs.getString("description"), rs.getString("draft"),
+                rs.getObject("published_revision", Integer.class), rs.getString("configuration"),
+                time(rs, "created_at_ms"), time(rs, "updated_at_ms")), id);
+        if (rows.isEmpty()) {
+            throw new NoSuchElementException("Workflow not found: " + id);
+        }
+        return rows.get(0);
+    }
+
+    public void updateWorkflow(String id, String name, String description, Instant now) {
+        if (name == null || name.isBlank() || name.length() > 255) {
+            throw new IllegalArgumentException("Workflow name must contain 1..255 characters");
+        }
+        sessionWrite(() -> {
+            requireExisting(jdbc.update("UPDATE ast_workflows SET name=?,description=?,updated_at_ms=? WHERE id=?",
+                    name, description, now.toEpochMilli(), id), "Workflow", id);
+            return null;
+        });
+    }
+
+    public void saveWorkflowDraft(String id, String configuration, Instant now) {
+        Objects.requireNonNull(configuration, "Workflow draft required");
+        sessionWrite(() -> {
+            requireExisting(jdbc.update("UPDATE ast_workflows SET draft=?,updated_at_ms=? WHERE id=?",
+                    configuration, now.toEpochMilli(), id), "Workflow", id);
+            return null;
+        });
+    }
+
+    public int publishWorkflow(String id, Consumer<String> validator, Instant now) {
+        return sessionWrite(() -> {
+            List<WorkflowData> rows = jdbc.query("SELECT * FROM ast_workflows WHERE id=? FOR UPDATE",
+                    (rs, row) -> new WorkflowData(rs.getString("id"), rs.getString("name"),
+                            rs.getString("description"), rs.getString("draft"),
+                            rs.getObject("published_revision", Integer.class), null,
+                            time(rs, "created_at_ms"), time(rs, "updated_at_ms")), id);
+            if (rows.isEmpty()) {
+                throw new NoSuchElementException("Workflow not found: " + id);
+            }
+            WorkflowData workflow = rows.get(0);
+            if (workflow.getDraft() == null) {
+                throw new IllegalStateException("Save a Workflow draft before publishing");
+            }
+            validator.accept(workflow.getDraft());
+            int revision = workflow.getPublishedRevision() == null ? 1
+                    : Math.addExact(workflow.getPublishedRevision(), 1);
+            jdbc.update("INSERT INTO ast_workflow_revisions(workflow_id,revision,configuration,published_at_ms) "
+                    + "VALUES (?,?,?,?)", id, revision, workflow.getDraft(), now.toEpochMilli());
+            jdbc.update("UPDATE ast_workflows SET published_revision=?,draft=NULL,updated_at_ms=? WHERE id=?",
+                    revision, now.toEpochMilli(), id);
+            return revision;
+        });
+    }
+
+    public String createTrigger(String name, Instant now) {
+        if (name == null || name.isBlank() || name.length() > 255) {
+            throw new IllegalArgumentException("Trigger name must contain 1..255 characters");
+        }
+        String id = UUID.randomUUID().toString();
+        sessionWrite(() -> jdbc.update("INSERT INTO ast_triggers(id, name, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)",
+                id, name, now.toEpochMilli(), now.toEpochMilli()));
+        return id;
+    }
+
+    public TriggerData getTrigger(String id) {
+        return trigger(id, false);
+    }
+
+    public void saveDraft(String id, String configuration, Instant now) {
+        Objects.requireNonNull(configuration, "Draft required");
+        sessionWrite(() -> {
+            int changed = jdbc.update("UPDATE ast_triggers SET draft=?, updated_at_ms=? WHERE id=?",
+                    configuration, now.toEpochMilli(), id);
+            requireExisting(changed, "Trigger", id);
+            return null;
+        });
+    }
+
+    /** Validate the locked draft and append a new immutable revision atomically. */
+    public int publish(String id, Consumer<String> validator, Instant now) {
+        return publishScheduled(id, draft -> {
+            validator.accept(draft);
+            return new ScheduleDefinition("MANUAL", null, "UTC", null, 0, null);
+        }, now);
+    }
+
+    /** Publishes a revision and its immutable Schedule in one database transaction. */
+    public int publishScheduled(String id, Function<String, ScheduleDefinition> scheduleFactory, Instant now) {
+        BucketWriteScope scope = writeGuard().requireScope(buckets.bucketFor(id), true);
+        return transaction.execute(status -> {
+            writeGuard().lock(scope, true);
+            TriggerData trigger = trigger(id, true);
+            if (trigger.getDraft() == null) {
+                throw new IllegalStateException("Save a draft before publishing");
+            }
+            ScheduleDefinition schedule = Objects.requireNonNull(scheduleFactory.apply(trigger.getDraft()),
+                    "Published schedule required");
+            JsonNode triggerConfiguration = Json.read(trigger.getDraft(), JsonNode.class);
+            if ("WORKFLOW".equals(triggerConfiguration.path("targetType").asText("EXECUTOR"))) {
+                String workflowId = triggerConfiguration.path("workflowId").asText();
+                int workflowRevision = triggerConfiguration.path("workflowRevision").asInt();
+                Integer published = jdbc.query("SELECT published_revision FROM ast_workflows WHERE id=?",
+                        rs -> rs.next() ? rs.getObject(1, Integer.class) : null, workflowId);
+                if (published == null || jdbc.queryForObject("SELECT COUNT(*) FROM ast_workflow_revisions "
+                        + "WHERE workflow_id=? AND revision=?", Integer.class, workflowId, workflowRevision) != 1) {
+                    throw new IllegalArgumentException("Trigger must reference an existing Workflow revision");
+                }
+            }
+            int revision = trigger.getPublishedRevision() == null ? 1 : Math.addExact(trigger.getPublishedRevision(), 1);
+            jdbc.update("INSERT INTO ast_trigger_revisions(trigger_id, revision, configuration, published_at_ms) VALUES (?, ?, ?, ?)",
+                    id, revision, trigger.getDraft(), now.toEpochMilli());
+            jdbc.update("UPDATE ast_triggers SET published_revision=?, draft=NULL, updated_at_ms=? WHERE id=?",
+                    revision, now.toEpochMilli(), id);
+            jdbc.update("UPDATE ast_schedules SET enabled=FALSE WHERE trigger_id=? AND enabled=TRUE", id);
+            String scheduleId = UUID.randomUUID().toString();
+            jdbc.update("""
+                    INSERT INTO ast_schedules(id, trigger_id, revision, type, cron_expression, time_zone,
+                        interval_ms, initial_delay_ms, enabled, next_fire_time_ms, bucket_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, scheduleId, id, revision, schedule.getType(), schedule.getCron(),
+                    schedule.getTimeZone(), schedule.getIntervalMillis(), schedule.getInitialDelayMillis(),
+                    trigger.isEnabled(), millis(schedule.getNextFireTime()), buckets.bucketFor(scheduleId));
+            writeGuard().beforeCommit(scope, true);
+            return revision;
+        });
+    }
+
+    public void setEnabled(String id, boolean enabled, Instant now) {
+        BucketWriteScope scope = writeGuard().requireScope(buckets.bucketFor(id), enabled);
+        transaction.executeWithoutResult(status -> {
+            writeGuard().lock(scope, enabled);
+            TriggerData trigger = trigger(id, true);
+            if (enabled && trigger.getPublishedRevision() == null) {
+                throw new IllegalStateException("Publish before enabling");
+            }
+            jdbc.update("UPDATE ast_triggers SET enabled=?, updated_at_ms=? WHERE id=?", enabled, now.toEpochMilli(), id);
+            jdbc.update("UPDATE ast_schedules SET enabled=? WHERE trigger_id=? AND revision=?",
+                    enabled, id, trigger.getPublishedRevision());
+            writeGuard().beforeCommit(scope, enabled);
+        });
+    }
+
+    /** Create the three distinct ordinary-run records in one transaction, pinned to the current publication. */
+    public RunData createRun(String triggerId, Instant now) {
+        return createRun(triggerId, now, null);
+    }
+
+    /** Resolves an optional broadcast target snapshot from the locked published revision. */
+    public RunData createRun(String triggerId, Instant now, Function<String, List<String>> targetResolver) {
+        trigger(triggerId, false);
+        BucketWriteScope scope = writeGuard().requireScope(buckets.bucketFor(triggerId), true);
+        return transaction.execute(status -> {
+            writeGuard().requireRootAdmission();
+            writeGuard().lock(scope, true);
+            // Report a missing definition before directing callers to its calculated owner.
+            // This read takes no row lock; mutation lock order remains Bucket then Trigger.
+            trigger(triggerId, false);
+            TriggerData trigger = trigger(triggerId, true);
+            if (!trigger.isEnabled() || trigger.getPublishedRevision() == null) {
+                throw new IllegalStateException("Trigger must be published and enabled");
+            }
+            String configuration = publishedConfiguration(triggerId, trigger.getPublishedRevision());
+            List<String> targets = targetResolver == null ? null : targetResolver.apply(configuration);
+            RunData run = createRunRecords(triggerId, trigger.getPublishedRevision(), null, now, targets, scope);
+            writeGuard().beforeCommit(scope, true);
+            return run;
+        });
+    }
+
+    /** Returns enabled, current-revision schedules for bounded occurrence generation. */
+    public List<ScheduleData> activeSchedules() {
+        return jdbc.query("""
+                SELECT s.*,b.owner_instance_id AS scope_instance,b.epoch AS scope_epoch FROM ast_schedules s JOIN ast_triggers t ON t.id=s.trigger_id
+                JOIN ast_buckets b ON b.id=s.bucket_id
+                WHERE s.enabled=TRUE AND t.enabled=TRUE AND s.revision=t.published_revision AND s.type<>'MANUAL'
+                  AND b.owner_broker_id=? AND b.owner_instance_id=? AND b.state='ACTIVE'
+                  AND b.lease_expire_at_ms>CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)
+                ORDER BY s.id
+                """, (rs, index) -> mapSchedule(rs), brokerId, session == null ? "" : session.getInstanceId())
+                .stream().filter(schedule -> schedule.getScope() != null
+                        && authorization.isCurrent(schedule.getScope())).toList();
+    }
+
+    /** Saves a bounded window only if the schedule still has the expected next time. */
+    public boolean saveOccurrenceWindow(String scheduleId, Instant expectedNextFireTime, List<Instant> fireTimes,
+                                        Instant nextFireTime, Instant now) {
+        throw new BrokerFencedException("Schedule snapshot scope required");
+    }
+
+    public boolean saveOccurrenceWindow(String scheduleId, Instant expectedNextFireTime, List<Instant> fireTimes,
+                                        Instant nextFireTime, Instant now, BucketWriteScope scope) {
+        return transaction.execute(status -> {
+            writeGuard().lock(scope, true);
+            List<String[]> contexts = jdbc.query("SELECT trigger_id,bucket_id FROM ast_schedules WHERE id=?",
+                    (rs, row) -> new String[] {rs.getString(1), rs.getString(2)}, scheduleId);
+            if (contexts.isEmpty() || Integer.parseInt(contexts.get(0)[1]) != scope.getBucketId()) {
+                return false;
+            }
+            TriggerData trigger = trigger(contexts.get(0)[0], true);
+            List<ScheduleData> rows = jdbc.query("SELECT s.*,b.owner_instance_id AS scope_instance,b.epoch AS scope_epoch FROM ast_schedules s JOIN ast_buckets b ON b.id=s.bucket_id WHERE s.id=? FOR UPDATE",
+                    (rs, index) -> mapSchedule(rs), scheduleId);
+            if (rows.isEmpty()) {
+                return false;
+            }
+            ScheduleData schedule = rows.get(0);
+            if (!trigger.isEnabled() || !Objects.equals(trigger.getPublishedRevision(), schedule.getRevision())
+                    || !schedule.isEnabled() || !Objects.equals(schedule.getNextFireTime(), expectedNextFireTime)) {
+                return false;
+            }
+            for (Instant fireTime : fireTimes) {
+                insertOccurrence(scheduleId, fireTime, now);
+            }
+            if (!Objects.equals(expectedNextFireTime, nextFireTime)) {
+                jdbc.update("UPDATE ast_schedules SET next_fire_time_ms=? WHERE id=?",
+                        millis(nextFireTime), scheduleId);
+            }
+            writeGuard().beforeCommit(scope, true);
+            return true;
+        });
+    }
+
+    /** Atomically claims due Occurrences, creates their Run hierarchy, and marks them TRIGGERED. */
+    public List<RunData> claimDueOccurrences(Instant now, int limit) {
+        return claimDueOccurrences(now, limit, null);
+    }
+
+    /** Claims due occurrences and resolves broadcast targets before creating their Tasks in the same transaction. */
+    public List<RunData> claimDueOccurrences(Instant now, int limit,
+                                             Function<String, List<String>> targetResolver) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("Positive claim limit required");
+        }
+        if (session == null || !session.isValid()) {
+            return List.of();
+        }
+        List<OccurrenceCandidate> due = jdbc.query("""
+                SELECT o.id,o.bucket_id,b.epoch FROM ast_occurrences o
+                JOIN ast_schedules s ON s.id=o.schedule_id
+                JOIN ast_triggers t ON t.id=s.trigger_id
+                JOIN ast_buckets b ON b.id=o.bucket_id
+                WHERE o.status='WAITING' AND o.fire_time_ms<=? AND s.enabled=TRUE AND t.enabled=TRUE
+                    AND s.revision=t.published_revision AND b.owner_broker_id=? AND b.owner_instance_id=?
+                    AND b.state='ACTIVE' AND b.lease_expire_at_ms>CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)
+                ORDER BY o.fire_time_ms,o.id LIMIT ?
+                """, (rs, index) -> new OccurrenceCandidate(rs.getString(1),
+                        new BucketWriteScope(rs.getInt(2), brokerId, session.getInstanceId(), rs.getLong(3))),
+                now.toEpochMilli(), brokerId, session.getInstanceId(), limit);
+        List<RunData> runs = new java.util.ArrayList<>();
+        for (OccurrenceCandidate candidate : due) {
+            try {
+                RunData run = claimOccurrence(candidate.id, now, targetResolver, candidate.scope);
+                if (run != null) {
+                    runs.add(run);
+                }
+            } catch (BrokerFencedException | BrokerRetiringException fenced) {
+                // A candidate may lose authorization after the scan.
+            }
+        }
+        return runs;
+    }
+
+    /** Revalidates ownership under a partition lock even if the candidate was loaded before a transfer. */
+    public RunData claimOccurrence(String occurrenceId, Instant now, Function<String, List<String>> targetResolver) {
+        throw new BrokerFencedException("Occurrence snapshot scope required");
+    }
+
+    public RunData claimOccurrence(String occurrenceId, Instant now, Function<String, List<String>> targetResolver,
+                                   BucketWriteScope scope) {
+        return transaction.execute(status -> {
+            writeGuard().requireRootAdmission();
+            writeGuard().lock(scope, true);
+            List<Integer> partitions = jdbc.query("SELECT bucket_id FROM ast_occurrences WHERE id=?",
+                    (rs, row) -> rs.getInt(1), occurrenceId);
+            if (partitions.isEmpty() || partitions.get(0) != scope.getBucketId()) {
+                return null;
+            }
+            List<String[]> links = jdbc.query("SELECT s.trigger_id,s.id FROM ast_occurrences o "
+                            + "JOIN ast_schedules s ON s.id=o.schedule_id WHERE o.id=?",
+                    (rs, row) -> new String[] {rs.getString(1), rs.getString(2)}, occurrenceId);
+            if (links.isEmpty()) {
+                return null;
+            }
+            TriggerData trigger = trigger(links.get(0)[0], true);
+            List<Integer> revisions = jdbc.query("SELECT revision FROM ast_schedules WHERE id=? AND enabled=TRUE FOR UPDATE",
+                    (rs, row) -> rs.getInt(1), links.get(0)[1]);
+            List<String> occurrences = jdbc.query("SELECT id FROM ast_occurrences WHERE id=? AND schedule_id=? "
+                            + "AND bucket_id=? AND status='WAITING' AND fire_time_ms<=? FOR UPDATE",
+                    (rs, row) -> rs.getString(1), occurrenceId, links.get(0)[1], scope.getBucketId(), now.toEpochMilli());
+            if (!trigger.isEnabled() || revisions.isEmpty() || occurrences.isEmpty()
+                    || !Objects.equals(trigger.getPublishedRevision(), revisions.get(0))) {
+                return null;
+            }
+            ScheduleRunContext context = new ScheduleRunContext(links.get(0)[0], revisions.get(0));
+            String configuration = publishedConfiguration(context.triggerId, context.revision);
+            List<String> targets = targetResolver == null ? null : targetResolver.apply(configuration);
+            int claimed = jdbc.update("UPDATE ast_occurrences SET status='CLAIMED',claim_epoch=? "
+                            + "WHERE id=? AND status='WAITING' AND bucket_id=?",
+                    scope.getEpoch(), occurrenceId, scope.getBucketId());
+            if (claimed != 1) {
+                throw new org.springframework.dao.OptimisticLockingFailureException("Occurrence changed before claim: " + occurrenceId);
+            }
+            RunData run = createRunRecords(context.triggerId, context.revision, occurrenceId, now, targets, scope);
+            int confirmed = jdbc.update("UPDATE ast_occurrences SET status='TRIGGERED' "
+                            + "WHERE id=? AND status='CLAIMED' AND claim_epoch=?",
+                    occurrenceId, scope.getEpoch());
+            if (confirmed != 1) {
+                throw new org.springframework.dao.OptimisticLockingFailureException("Occurrence changed before confirmation: " + occurrenceId);
+            }
+            writeGuard().beforeCommit(scope, true);
+            return run;
+        });
+    }
+
+    public RunData getRun(String id) {
+        return transaction.execute(status -> readRun(id));
+    }
+
+    public RunData runForTask(String taskId) {
+        String runId = jdbc.queryForObject("SELECT j.run_id FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id "
+                + "WHERE t.id=?", String.class, taskId);
+        return getRun(runId);
+    }
+
+    /** Applies one identity-bearing lifecycle fact atomically with Task/Attempt and Run aggregation. */
+    public TaskTransitionResult applyTaskEvent(TaskEvent event) {
+        Objects.requireNonNull(event, "Task event required");
+        try {
+            return transaction.execute(status -> {
+            boolean manual = event.getType() == TaskEvent.Type.MANUAL_RETRY;
+            BucketWriteScope scope = event.getScope();
+            if (manual) {
+                writeGuard().requireRootAdmission();
+            }
+            writeGuard().lock(scope, manual);
+            TaskData previous = lockScopedTask(event.getTaskId(), scope, manual);
+            if (previous == null) {
+                return new TaskTransitionResult(TransitionDisposition.REJECTED, null, null,
+                        "Task missing, Broker not permitted, or ownership changed");
+            }
+            TaskAttempt previousAttempt = previous.getCurrentAttemptNo() == 0 ? null : attempts.lockCurrent(previous);
+            boolean continuesGrant = switch (event.getType()) {
+                case STARTED, DISPATCH_ACK, DISPATCH_REJECTED, DISPATCH_NOT_SENT -> true;
+                default -> false;
+            };
+            if (continuesGrant && previousAttempt != null
+                    && !Objects.equals(previousAttempt.getAuthorizingBucketEpoch(), scope.getEpoch())) {
+                return new TaskTransitionResult(TransitionDisposition.REJECTED, previous, previousAttempt,
+                        "Attempt belongs to a previous Bucket grant", "BROKER_FENCED");
+            }
+            if (manual && !manualRunQuiescent(previous)) {
+                return new TaskTransitionResult(TransitionDisposition.REJECTED, previous, previousAttempt,
+                        "Manual retry requires a failed, fully settled Run without UNKNOWN");
+            }
+            boolean manualExecution = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM ast_task_manual_retries WHERE task_id=?", Long.class, previous.getId()) > 0;
+            RetryPolicy policy = retryPolicy(previous.getId());
+            Instant deadline = manual ? manualDeadline(previous.getId(), event.getNow()) : null;
+            boolean allocating = event.getType() == TaskEvent.Type.PREPARE_DISPATCH
+                    || event.getType() == TaskEvent.Type.PREPARE_RETRY;
+            boolean recovering = event.getType() == TaskEvent.Type.LEASE_EXPIRED;
+            boolean checkingGrant = previousAttempt != null && previousAttempt.getLeaseExpireAt() != null
+                    && !previousAttempt.getStatus().isTerminal() && switch (event.getType()) {
+                        case STARTED, SUCCESS, FAILED, STOPPED, DISPATCH_ACK -> true;
+                        default -> false;
+                    };
+            Instant grantedAt = allocating || recovering || checkingGrant ? databaseTime() : event.getNow();
+            TaskEvent effective = recovering ? event.atDatabaseTime(grantedAt) : event;
+            TaskTransitionResult result = stateMachine.transition(previous, previousAttempt, effective,
+                    policy, jitter, manualExecution, deadline, grantedAt, leaseDuration);
+            if (!result.isApplied()) {
+                return result;
+            }
+            TaskData next = result.getTask();
+            TaskAttempt nextAttempt = result.getAttempt();
+            if (nextAttempt != previousAttempt) {
+                if (next.getCurrentAttemptNo() != previous.getCurrentAttemptNo()) {
+                    attempts.insert(nextAttempt, scope.getEpoch());
+                    bindManualAttempt(next.getId(), next.getCurrentAttemptNo());
+                } else if (recovering) {
+                    attempts.expire(previousAttempt, nextAttempt, grantedAt);
+                } else {
+                    attempts.save(previousAttempt, nextAttempt);
+                }
+            }
+            if (manual) {
+                recordManualRetry(previous, next, event);
+                jdbc.update("UPDATE ast_runs r JOIN ast_jobs j ON j.run_id=r.id SET r.owner_epoch=? WHERE j.id=?",
+                        scope.getEpoch(), previous.getJobId());
+                restoreWorkflowDependents(previous);
+            }
+            persistTask(previous, next);
+            String oldRunStatus = jdbc.queryForObject("SELECT r.status FROM ast_runs r JOIN ast_jobs j "
+                    + "ON j.run_id=r.id WHERE j.id=?", String.class, next.getJobId());
+            String runStatus = aggregate(next, next.getStatus(), next.getResult(), next.getErrorMessage(),
+                    millis(next.getFinishedTime()));
+            if (!terminal(oldRunStatus) && terminal(runStatus)) {
+                scheduleFeedback(next.getJobId(), effective.getNow());
+            }
+            writeGuard().beforeCommit(scope, manual);
+            TaskAttempt persisted = next.getCurrentAttemptNo() == 0 ? null
+                    : attempts.find(next.getId(), next.getCurrentAttemptNo()).orElse(null);
+            return new TaskTransitionResult(result.getDisposition(), next, persisted,
+                    result.getMessage(), result.getRejectionCode());
+            });
+        } catch (BrokerFencedException fenced) {
+            return new TaskTransitionResult(TransitionDisposition.REJECTED, null, null,
+                    fenced.getMessage(), "BROKER_FENCED");
+        }
+    }
+
+    /** Reads only expired current grants belonging to this Broker, using the recovery index and database time. */
+    public List<RecoveryCandidate> expiredAttempts(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("Positive recovery batch size required");
+        }
+        if (!permitted.getAsBoolean() || session == null || !session.isValid()) {
+            return List.of();
+        }
+        return transaction.execute(status -> {
+            Instant now = databaseTime();
+            return List.copyOf(jdbc.query("""
+                    SELECT a.task_id,r.bucket_id,b.epoch FROM ast_task_attempts a
+                    JOIN ast_tasks t ON t.id=a.task_id AND t.current_attempt_no=a.attempt_no
+                    JOIN ast_jobs j ON j.id=t.job_id JOIN ast_runs r ON r.id=j.run_id
+                    JOIN ast_buckets b ON b.id=r.bucket_id
+                    WHERE a.status IN ('DISPATCHING','DISPATCHED','RUNNING','CANCEL_REQUESTED','UNKNOWN')
+                        AND a.lease_expire_at_ms<=? AND a.fencing_token IS NOT NULL
+                        AND t.status=a.status AND t.last_fencing_token=a.fencing_token
+                        AND r.broker_id=? AND b.owner_broker_id=? AND b.owner_instance_id=?
+                        AND r.owner_epoch=b.epoch AND b.lease_expire_at_ms>? AND b.state IN ('ACTIVE','DRAINING')
+                    ORDER BY a.lease_expire_at_ms,a.task_id LIMIT ?
+                    """, (rs, row) -> {
+                        TaskData task = jdbc.queryForObject("SELECT * FROM ast_tasks WHERE id=?",
+                                (record, index) -> mapTask(record), rs.getString("task_id"));
+                        TaskAttempt attempt = attempts.find(task.getId(), task.getCurrentAttemptNo()).orElseThrow();
+                        BucketWriteScope scope = new BucketWriteScope(rs.getInt("bucket_id"), brokerId,
+                                session.getInstanceId(), rs.getLong("epoch"));
+                        return new RecoveryCandidate(rs.getInt("bucket_id"),
+                                TaskEvent.leaseExpired(task, attempt, now).withScope(scope));
+                    }, now.toEpochMilli(), brokerId, brokerId, session.getInstanceId(), now.toEpochMilli(), limit)
+                    .stream().filter(candidate -> authorization.isCurrent(candidate.getEvent().getScope())).toList());
+        });
+    }
+
+    /** Extends only a current RUNNING grant; no aggregation, feedback or dispatch occurs here. */
+    public LeaseRenewalResult renewLease(LeaseRenewal request) {
+        return LeaseRenewalResult.rejected("Bucket scope required", "BROKER_FENCED");
+    }
+
+    public LeaseRenewalResult renewLease(LeaseRenewal request, BucketWriteScope scope) {
+        Objects.requireNonNull(request, "Renewal required");
+        try {
+        return transaction.execute(status -> {
+            writeGuard().lock(scope, false);
+            TaskData task = lockScopedTask(request.getTaskId(), scope, false);
+            if (task == null || !task.getJobId().equals(request.getJobId())) {
+                return LeaseRenewalResult.rejected("Task association or ownership is not renewable");
+            }
+            if (!task.getExecutionId().equals(request.getExecutionId())
+                    || task.getCurrentAttemptNo() != request.getAttemptNo()
+                    || task.getLastFencingToken() != request.getFencingToken()) {
+                return LeaseRenewalResult.rejected("Attempt authorization has been superseded", "STALE_ATTEMPT");
+            }
+            TaskAttempt attempt = attempts.lockCurrent(task);
+            Instant now = databaseTime();
+            if (attempt == null || !Objects.equals(attempt.getFencingToken(), request.getFencingToken())) {
+                return LeaseRenewalResult.rejected("Attempt token is not current", "STALE_ATTEMPT");
+            }
+            if (!Objects.equals(attempt.getAuthorizingBucketEpoch(), scope.getEpoch())) {
+                return LeaseRenewalResult.rejected("Execution lease cannot move to another Bucket grant", "BROKER_FENCED");
+            }
+            if (!attempt.getWorkerId().equals(request.getWorkerId())
+                    || !Objects.equals(task.getWorkerId(), request.getWorkerId())) {
+                return LeaseRenewalResult.rejected("Attempt Worker mismatch");
+            }
+            if (!attempt.getStatus().isTerminal() && attempt.getLeaseExpireAt() != null
+                    && !now.isBefore(attempt.getLeaseExpireAt())) {
+                return LeaseRenewalResult.rejected("Execution lease expired", "LEASE_EXPIRED");
+            }
+            if (!"RUNNING".equals(task.getStatus()) || task.getCancelRequestedAt() != null
+                    || attempt.getStatus() != AttemptStatus.RUNNING
+                    || !Objects.equals(task.getWorkerId(), request.getWorkerId())
+                    || attempt.getCancelRequestedAt() != null || attempt.getLeaseExpireAt() == null
+                    || !now.isBefore(attempt.getLeaseExpireAt())) {
+                return LeaseRenewalResult.rejected("Attempt state is not renewable");
+            }
+            if (request.getRenewSeq() == attempt.getLeaseRenewSeq()) {
+                return new LeaseRenewalResult(TransitionDisposition.DUPLICATE, attempt.getLeaseExpireAt(),
+                        Math.subtractExact(attempt.getLeaseExpireAt().toEpochMilli(), now.toEpochMilli()), null);
+            }
+            Instant expiry;
+            long version;
+            try {
+                if (request.getRenewSeq() != Math.addExact(attempt.getLeaseRenewSeq(), 1)) {
+                    return LeaseRenewalResult.rejected("Renewal sequence is not the next sequence");
+                }
+                expiry = Instant.ofEpochMilli(Math.max(attempt.getLeaseExpireAt().toEpochMilli(),
+                        Math.addExact(now.toEpochMilli(), leaseDuration.toMillis())));
+                version = Math.addExact(task.getVersion(), 1);
+            } catch (ArithmeticException overflow) {
+                return LeaseRenewalResult.rejected("Renewal sequence or timestamp range exhausted");
+            }
+            attempts.renew(attempt, expiry, request.getRenewSeq(), now);
+            int changed = jdbc.update("""
+                    UPDATE ast_tasks SET version=?,updated_at_ms=?
+                    WHERE id=? AND job_id=? AND execution_id=? AND current_attempt_no=?
+                        AND status='RUNNING' AND version=? AND last_fencing_token=?
+                        AND worker_id=? AND cancel_requested_at_ms IS NULL
+                    """, version, now.toEpochMilli(), task.getId(), task.getJobId(), task.getExecutionId(),
+                    task.getCurrentAttemptNo(), task.getVersion(), task.getLastFencingToken(), task.getWorkerId());
+            if (changed != 1) {
+                throw new org.springframework.dao.OptimisticLockingFailureException("Task changed during renewal");
+            }
+            writeGuard().beforeCommit(scope, false);
+            return new LeaseRenewalResult(TransitionDisposition.APPLIED, expiry,
+                    Math.subtractExact(expiry.toEpochMilli(), now.toEpochMilli()), null);
+        });
+        } catch (BrokerFencedException fenced) {
+            return LeaseRenewalResult.rejected(fenced.getMessage(), "BROKER_FENCED");
+        }
+    }
+
+    private Instant databaseTime() {
+        Long millis = jdbc.queryForObject("SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED)", Long.class);
+        return Instant.ofEpochMilli(Objects.requireNonNull(millis, "Database time required"));
+    }
+
+    /** Returns retry candidates without mutating their captured versions. */
+    public List<TaskData> dueRetryTasks(Instant now, int limit) {
+        return dueRetryTaskCandidates(now, limit).stream().map(ScopedTaskCandidate::getTask).toList();
+    }
+
+    private void persistTask(TaskData previous, TaskData next) {
+        int changed = jdbc.update("""
+                UPDATE ast_tasks SET worker_id=?,status=?,current_attempt_no=?,result=?,error_message=?,
+                    error_stack_trace=?,started_at_ms=?,finished_at_ms=?,retry_count=?,next_retry_at_ms=?,
+                    cancel_requested_at_ms=?,updated_at_ms=?,version=?,timeout_at_ms=?,dead_at_ms=?,last_fencing_token=?
+                WHERE id=? AND execution_id=? AND current_attempt_no=? AND status=? AND version=? AND last_fencing_token=?
+                """, next.getWorkerId(), next.getStatus(), next.getCurrentAttemptNo(), next.getResult(),
+                next.getErrorMessage(), next.getErrorStackTrace(), millis(next.getStartedTime()),
+                millis(next.getFinishedTime()), next.getRetryCount(), millis(next.getNextRetryAt()),
+                millis(next.getCancelRequestedAt()), next.getUpdatedTime().toEpochMilli(), next.getVersion(),
+                millis(next.getTimeoutAt()), millis(next.getDeadAt()), next.getLastFencingToken(), previous.getId(), previous.getExecutionId(),
+                previous.getCurrentAttemptNo(),
+                previous.getStatus(), previous.getVersion(), previous.getLastFencingToken());
+        if (changed != 1) {
+            throw new org.springframework.dao.OptimisticLockingFailureException("Task changed: " + previous.getId());
+        }
+    }
+
+    /** Tasks whose configured total lifetime has elapsed, including time in RETRY_WAIT. */
+    public List<TaskData> expiredTasks(Instant now, int limit) {
+        return expiredTaskCandidates(now, limit).stream().map(ScopedTaskCandidate::getTask).toList();
+    }
+
+    public List<TaskData> activeTasks() {
+        return activeTaskCandidates().stream().map(ScopedTaskCandidate::getTask).toList();
+    }
+
+    public List<TaskData> expiredCancellations(Instant now, long graceMillis, int limit) {
+        return expiredCancellationCandidates(now, graceMillis, limit).stream().map(ScopedTaskCandidate::getTask).toList();
+    }
+
+    public List<ScopedTaskCandidate> dueRetryTaskCandidates(Instant now, int limit) {
+        return scopedTasks("t.status='RETRY_WAIT' AND t.next_retry_at_ms<=? "
+                + "AND (t.timeout_at_ms IS NULL OR t.timeout_at_ms>?) ORDER BY t.next_retry_at_ms,t.id LIMIT ?",
+                now.toEpochMilli(), now.toEpochMilli(), limit);
+    }
+
+    public List<ScopedTaskCandidate> expiredTaskCandidates(Instant now, int limit) {
+        return scopedTasks("t.timeout_at_ms IS NOT NULL AND t.timeout_at_ms<=? "
+                + "AND t.status IN ('READY','DISPATCHING','DISPATCHED','RUNNING','RETRY_WAIT') "
+                + "ORDER BY t.timeout_at_ms,t.id LIMIT ?", now.toEpochMilli(), limit);
+    }
+
+    public List<ScopedTaskCandidate> activeTaskCandidates() {
+        return scopedTasks("t.status IN ('DISPATCHING','DISPATCHED','RUNNING','CANCEL_REQUESTED') ORDER BY t.id");
+    }
+
+    public List<ScopedTaskCandidate> expiredCancellationCandidates(Instant now, long graceMillis, int limit) {
+        return scopedTasks("t.status='CANCEL_REQUESTED' AND t.cancel_requested_at_ms<=? "
+                + "ORDER BY t.cancel_requested_at_ms,t.id LIMIT ?", now.minusMillis(graceMillis).toEpochMilli(), limit);
+    }
+
+    private List<ScopedTaskCandidate> scopedTasks(String predicate, Object... args) {
+        if (session == null || !session.isValid()) {
+            return List.of();
+        }
+        Object[] parameters = new Object[args.length + 2];
+        parameters[0] = brokerId;
+        parameters[1] = session.getInstanceId();
+        System.arraycopy(args, 0, parameters, 2, args.length);
+        List<ScopedTaskCandidate> rows = jdbc.query("SELECT t.*,r.bucket_id AS scope_bucket,b.epoch AS scope_epoch "
+                + "FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id JOIN ast_runs r ON r.id=j.run_id "
+                + "JOIN ast_buckets b ON b.id=r.bucket_id WHERE r.broker_id=? AND b.owner_broker_id=r.broker_id "
+                + "AND b.owner_instance_id=? AND r.owner_epoch=b.epoch AND b.state IN ('ACTIVE','DRAINING') "
+                + "AND b.lease_expire_at_ms>CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED) AND " + predicate,
+                (rs, index) -> new ScopedTaskCandidate(mapTask(rs), new BucketWriteScope(
+                        rs.getInt("scope_bucket"), brokerId, session.getInstanceId(), rs.getLong("scope_epoch"))), parameters);
+        return rows.stream().filter(candidate -> authorization.isCurrent(candidate.getScope())).toList();
+    }
+
+    private RetryPolicy retryPolicy(String taskId) {
+        return jdbc.queryForObject("SELECT COALESCE(j.configuration,v.configuration) AS configuration "
+                        + "FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id "
+                        + "JOIN ast_runs r ON r.id=j.run_id "
+                        + "JOIN ast_trigger_revisions v ON v.trigger_id=r.trigger_id AND v.revision=r.revision "
+                        + "WHERE t.id=?", (rs, index) -> RetryPolicy.fromJson(
+                                Json.read(rs.getString("configuration"), JsonNode.class).get("retry")), taskId);
+    }
+
+    private String aggregate(TaskData task, String target, String result, String error, Long finished) {
+        jdbc.query("SELECT id FROM ast_jobs WHERE id=? FOR UPDATE", (rs, row) -> rs.getString(1), task.getJobId());
+        List<String> states = jdbc.query("SELECT status FROM ast_tasks WHERE job_id=? ORDER BY id FOR UPDATE",
+                (rs, row) -> rs.getString(1), task.getJobId());
+        String jobStatus;
+        if (states.contains("UNKNOWN")) {
+            jobStatus = "UNKNOWN";
+        } else if (states.stream().allMatch("SUCCESS"::equals)) {
+            jobStatus = "SUCCESS";
+        } else if (states.stream().allMatch(this::taskTerminal)) {
+            jobStatus = "FAILED";
+        } else if (states.contains("RUNNING")) {
+            jobStatus = "RUNNING";
+        } else if (states.contains("CANCEL_REQUESTED")) {
+            jobStatus = "CANCEL_REQUESTED";
+        } else if (states.contains("DISPATCHING")) {
+            jobStatus = "DISPATCHING";
+        } else if (states.contains("DISPATCHED")) {
+            jobStatus = "DISPATCHED";
+        } else if (states.contains("RETRY_WAIT")) {
+            jobStatus = "RETRY_WAIT";
+        } else {
+            jobStatus = "READY";
+        }
+        String jobError = "FAILED".equals(jobStatus) ? errorForJob(task.getJobId()) : error;
+        jdbc.update("UPDATE ast_jobs SET status=?, result=?, error_message=? WHERE id=?",
+                jobStatus, "SUCCESS".equals(jobStatus) && states.size() == 1
+                        ? resultForJob(task.getJobId()) : null, jobError, task.getJobId());
+        String runId = jdbc.queryForObject("SELECT run_id FROM ast_jobs WHERE id=?", String.class, task.getJobId());
+        String workflowId = jdbc.queryForObject("SELECT workflow_id FROM ast_runs WHERE id=?", String.class, runId);
+        if (workflowId != null) {
+            return advanceWorkflow(runId, finished == null ? Instant.now() : Instant.ofEpochMilli(finished));
+        }
+        Long runFinished = terminal(jobStatus) ? finished : null;
+        jdbc.update("UPDATE ast_runs SET status=?, finished_at_ms=? WHERE id=?", jobStatus, runFinished, runId);
+        return jobStatus;
+    }
+
+    private String advanceWorkflow(String runId, Instant now) {
+        jdbc.query("SELECT id FROM ast_runs WHERE id=? FOR UPDATE", (rs, row) -> rs.getString(1), runId);
+        List<WorkflowRunContext> contexts = jdbc.query("SELECT r.workflow_id,r.workflow_revision,v.configuration "
+                        + "FROM ast_runs r JOIN ast_workflow_revisions v ON v.workflow_id=r.workflow_id "
+                        + "AND v.revision=r.workflow_revision WHERE r.id=?",
+                (rs, row) -> new WorkflowRunContext(rs.getString("workflow_id"),
+                        rs.getInt("workflow_revision"), rs.getString("configuration")), runId);
+        if (contexts.isEmpty()) {
+            throw new IllegalStateException("Workflow revision disappeared from Run");
+        }
+        JsonNode graph = Json.read(contexts.get(0).configuration, JsonNode.class);
+        boolean changed;
+        do {
+            changed = false;
+            for (JsonNode node : graph.path("nodes")) {
+                String key = node.path("nodeKey").asText();
+                List<String> predecessors = new java.util.ArrayList<>();
+                for (JsonNode edge : graph.path("edges")) {
+                    if (key.equals(edge.path("targetNodeKey").asText())) {
+                        predecessors.add(edge.path("sourceNodeKey").asText());
+                    }
+                }
+                List<String> predecessorStates = new java.util.ArrayList<>();
+                for (String predecessor : predecessors) {
+                    List<String> states = jdbc.query("SELECT status FROM ast_jobs WHERE run_id=? AND node_key=? FOR UPDATE",
+                            (rs, row) -> rs.getString(1), runId, predecessor);
+                    predecessorStates.add(states.isEmpty() ? "WAITING" : states.get(0));
+                }
+                List<String> states = jdbc.query("SELECT status FROM ast_jobs WHERE run_id=? AND node_key=? FOR UPDATE",
+                        (rs, row) -> rs.getString(1), runId, key);
+                if (states.isEmpty() || !"WAITING".equals(states.get(0))) {
+                    continue;
+                }
+                if (predecessorStates.stream().allMatch("SUCCESS"::equals)) {
+                    String type = node.path("type").asText();
+                    if ("EXECUTOR".equals(type)) {
+                        String executor = node.path("executor").toString();
+                        jdbc.update("UPDATE ast_jobs SET status='READY' WHERE run_id=? AND node_key=? AND status='WAITING'",
+                                runId, key);
+                        String jobId = jdbc.queryForObject("SELECT id FROM ast_jobs WHERE run_id=? AND node_key=?",
+                                String.class, runId, key);
+                        insertNodeTask(jobId, executor, now);
+                    } else {
+                        jdbc.update("UPDATE ast_jobs SET status='SUCCESS' WHERE run_id=? AND node_key=? AND status='WAITING'",
+                                runId, key);
+                    }
+                    changed = true;
+                } else if (predecessorStates.stream().allMatch(this::workflowNodeTerminal)
+                        && predecessorStates.stream().anyMatch(value -> !"SUCCESS".equals(value))) {
+                    jdbc.update("UPDATE ast_jobs SET status='BLOCKED',error_message='A predecessor did not succeed' "
+                                    + "WHERE run_id=? AND node_key=? AND status='WAITING'", runId, key);
+                    changed = true;
+                }
+            }
+        } while (changed);
+
+        List<String> nodeStates = jdbc.query("SELECT status FROM ast_jobs WHERE run_id=? ORDER BY id FOR UPDATE",
+                (rs, row) -> rs.getString(1), runId);
+        String status;
+        if (nodeStates.contains("UNKNOWN")) {
+            status = "UNKNOWN";
+        } else if (nodeStates.stream().allMatch("SUCCESS"::equals)) {
+            status = "SUCCESS";
+        } else if (nodeStates.stream().allMatch(this::workflowNodeTerminal)) {
+            status = "FAILED";
+        } else if (nodeStates.contains("RUNNING")) {
+            status = "RUNNING";
+        } else if (nodeStates.contains("RETRY_WAIT")) {
+            status = "RETRY_WAIT";
+        } else if (nodeStates.contains("DISPATCHED")) {
+            status = "DISPATCHED";
+        } else if (nodeStates.contains("DISPATCHING")) {
+            status = "DISPATCHING";
+        } else {
+            status = "READY";
+        }
+        Long finished = terminal(status) ? now.toEpochMilli() : null;
+        jdbc.update("UPDATE ast_runs SET status=?,finished_at_ms=? WHERE id=?", status, finished, runId);
+        return status;
+    }
+
+    private boolean workflowNodeTerminal(String status) {
+        return "SUCCESS".equals(status) || "FAILED".equals(status) || "BLOCKED".equals(status);
+    }
+
+    private void insertNodeTask(String jobId, String configuration, Instant now) {
+        jdbc.update("INSERT INTO ast_tasks(id,job_id,execution_id,status,created_at_ms,updated_at_ms,timeout_at_ms) "
+                        + "VALUES (?,?,?,?,?,?, "
+                        + "CASE WHEN COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(?, '$.timeoutMillis')) AS SIGNED),0)>0 "
+                        + "THEN ?+CAST(JSON_UNQUOTE(JSON_EXTRACT(?, '$.timeoutMillis')) AS SIGNED) ELSE NULL END)",
+                UUID.randomUUID().toString(), jobId, UUID.randomUUID().toString(), stateMachine.initialState(), now.toEpochMilli(),
+                now.toEpochMilli(), configuration, now.toEpochMilli(), configuration);
+    }
+
+    private String errorForJob(String jobId) {
+        List<String> errors = jdbc.query("SELECT error_message FROM ast_tasks WHERE job_id=? AND status IN ('FAILED','DEAD') "
+                        + "AND error_message IS NOT NULL ORDER BY id LIMIT 1",
+                (rs, row) -> rs.getString(1), jobId);
+        return errors.isEmpty() ? null : errors.get(0);
+    }
+
+    private String resultForJob(String jobId) {
+        List<String> results = jdbc.query("SELECT result FROM ast_tasks WHERE job_id=? AND status='SUCCESS' "
+                        + "AND result IS NOT NULL ORDER BY id LIMIT 1",
+                (rs, row) -> rs.getString(1), jobId);
+        return results.isEmpty() ? null : results.get(0);
+    }
+
+    private boolean taskTerminal(String state) {
+        return terminal(state) || "DEAD".equals(state);
+    }
+
+    private boolean terminal(String state) {
+        return state.equals("SUCCESS") || state.equals("FAILED");
+    }
+
+    private TriggerData trigger(String id, boolean lock) {
+        List<TriggerData> rows = jdbc.query("SELECT * FROM ast_triggers WHERE id=?" + (lock ? " FOR UPDATE" : ""),
+                (rs, index) -> new TriggerData(rs.getString("id"), rs.getString("name"), rs.getString("draft"),
+                        rs.getObject("published_revision", Integer.class), rs.getBoolean("enabled"),
+                        time(rs, "created_at_ms"), time(rs, "updated_at_ms")), id);
+        if (rows.isEmpty()) {
+            throw new NoSuchElementException("Trigger not found: " + id);
+        }
+        return rows.get(0);
+    }
+
+    private RunData readRun(String id) {
+        List<RunData> rows = jdbc.query("""
+                SELECT r.*, v.configuration,b.owner_instance_id AS scope_instance,b.epoch AS scope_epoch,
+                       b.owner_broker_id AS scope_broker,b.state AS scope_state,b.lease_expire_at_ms AS scope_expiry,
+                       CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED) AS scope_now
+                FROM ast_runs r JOIN ast_trigger_revisions v
+                ON v.trigger_id=r.trigger_id AND v.revision=r.revision
+                JOIN ast_buckets b ON b.id=r.bucket_id WHERE r.id=?
+                """, (rs, index) -> new RunData(rs.getString("id"), rs.getString("trigger_id"), rs.getInt("revision"),
+                rs.getString("configuration"), rs.getString("status"), rs.getString("occurrence_id"),
+                rs.getString("workflow_id"), rs.getObject("workflow_revision", Integer.class),
+                time(rs, "created_at_ms"), time(rs, "finished_at_ms"),
+                jobs(id), rs.getInt("bucket_id"), rs.getString("broker_id"),
+                rs.getObject("owner_epoch", Long.class), brokerId.equals(rs.getString("scope_broker"))
+                        && brokerId.equals(rs.getString("broker_id"))
+                        && rs.getLong("owner_epoch") == rs.getLong("scope_epoch")
+                        && rs.getLong("scope_expiry") > rs.getLong("scope_now")
+                        && List.of("ACTIVE", "DRAINING").contains(rs.getString("scope_state"))
+                        ? snapshotScope(rs.getInt("bucket_id"), rs.getString("scope_instance"),
+                                rs.getLong("scope_epoch")) : null), id);
+        if (rows.isEmpty()) {
+            throw new NoSuchElementException("Run not found: " + id);
+        }
+        return rows.get(0);
+    }
+
+    private List<JobData> jobs(String runId) {
+        return jdbc.query("SELECT * FROM ast_jobs WHERE run_id=? ORDER BY id", (rs, index) -> {
+            String jobId = rs.getString("id");
+            return new JobData(jobId, runId, rs.getString("status"), rs.getString("result"), rs.getString("error_message"),
+                    rs.getString("node_key"), rs.getString("node_type"), rs.getString("configuration"),
+                    jdbc.query("SELECT * FROM ast_tasks WHERE job_id=? ORDER BY target_worker_id,id",
+                            (task, number) -> mapTask(task), jobId));
+        }, runId);
+    }
+
+    private TaskData lockScopedTask(String id, BucketWriteScope scope, boolean manual) {
+        List<String[]> rows = jdbc.query("SELECT r.id,j.id,r.broker_id,r.owner_epoch,r.bucket_id "
+                        + "FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id "
+                        + "JOIN ast_runs r ON r.id=j.run_id WHERE t.id=?",
+                (rs, row) -> new String[] {rs.getString(1), rs.getString(2), rs.getString(3),
+                        rs.getString(4), rs.getString(5)}, id);
+        if (rows.isEmpty()) {
+            return null;
+        }
+        String[] row = rows.get(0);
+        if (Integer.parseInt(row[4]) != scope.getBucketId()) {
+            throw new BrokerFencedException("Task belongs to another Bucket");
+        }
+        List<String[]> locked = jdbc.query("SELECT broker_id,owner_epoch FROM ast_runs WHERE id=? FOR UPDATE",
+                (rs, index) -> new String[] {rs.getString(1), rs.getString(2)}, row[0]);
+        if (locked.isEmpty()) {
+            return null;
+        }
+        if (!manual && (!brokerId.equals(locked.get(0)[0])
+                || !Long.toString(scope.getEpoch()).equals(locked.get(0)[1]))) {
+            throw new BrokerFencedException("Run is not bound to the captured Bucket grant");
+        }
+        jdbc.query("SELECT id FROM ast_jobs WHERE id=? AND run_id=? FOR UPDATE",
+                (rs, index) -> rs.getString(1), row[1], row[0]);
+        return jdbc.query("SELECT * FROM ast_tasks WHERE id=? AND job_id=? FOR UPDATE",
+                (rs, index) -> mapTask(rs), id, row[1]).stream().findFirst().orElse(null);
+    }
+
+    private boolean manualRunQuiescent(TaskData task) {
+        String runId = jdbc.queryForObject("SELECT run_id FROM ast_jobs WHERE id=?", String.class, task.getJobId());
+        // Admission follows the Run lock using current reads, not the repeatable-read snapshot
+        // established before that lock. Another admission may have reopened the Run meanwhile.
+        String status = jdbc.queryForObject("SELECT status FROM ast_runs WHERE id=? FOR UPDATE", String.class, runId);
+        if (!"FAILED".equals(status)) {
+            return false;
+        }
+        List<String> jobs = jdbc.query("SELECT status FROM ast_jobs WHERE run_id=? ORDER BY id FOR UPDATE",
+                (rs, row) -> rs.getString(1), runId);
+        List<String> tasks = jdbc.query("SELECT t.status FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id "
+                + "WHERE j.run_id=? ORDER BY t.id FOR UPDATE", (rs, row) -> rs.getString(1), runId);
+        List<String> history = jdbc.query("SELECT a.status FROM ast_task_attempts a "
+                + "JOIN ast_tasks t ON t.id=a.task_id JOIN ast_jobs j ON j.id=t.job_id "
+                + "WHERE j.run_id=? ORDER BY a.task_id,a.attempt_no FOR UPDATE", (rs, row) -> rs.getString(1), runId);
+        return jobs.stream().allMatch(this::workflowNodeTerminal)
+                && tasks.stream().allMatch(this::taskTerminal)
+                && history.stream().allMatch(value -> List.of("SUCCESS", "FAILED", "TIMED_OUT", "LOST").contains(value));
+    }
+
+    private Instant manualDeadline(String taskId, Instant now) {
+        String configuration = jdbc.queryForObject("SELECT COALESCE(j.configuration,v.configuration) "
+                + "FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id JOIN ast_runs r ON r.id=j.run_id "
+                + "JOIN ast_trigger_revisions v ON v.trigger_id=r.trigger_id AND v.revision=r.revision "
+                + "WHERE t.id=?", String.class, taskId);
+        long timeout = Json.read(configuration, JsonNode.class).path("timeoutMillis").asLong(0);
+        return timeout <= 0 ? null : dev.asteria.storage.retry.RetryDelayCalculator.nextRetryAt(now, timeout);
+    }
+
+    private void recordManualRetry(TaskData previous, TaskData next, TaskEvent event) {
+        String runId = jdbc.queryForObject("SELECT run_id FROM ast_jobs WHERE id=?", String.class, previous.getJobId());
+        String previousBroker = jdbc.queryForObject("SELECT broker_id FROM ast_runs WHERE id=?", String.class, runId);
+        jdbc.update("""
+                INSERT INTO ast_task_manual_retries(id,task_id,requested_at_ms,broker_id,previous_broker_id,
+                    reason,`operator`,source_version,previous_attempt_no,previous_dead_at_ms,
+                    previous_error_message,previous_timeout_at_ms,timeout_at_ms)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, UUID.randomUUID().toString(), previous.getId(), event.getNow().toEpochMilli(), brokerId,
+                previousBroker, event.getManualReason(), event.getOperator(), previous.getVersion(),
+                previous.getCurrentAttemptNo(), millis(previous.getDeadAt()), previous.getErrorMessage(),
+                millis(previous.getTimeoutAt()), millis(next.getTimeoutAt()));
+        jdbc.update("UPDATE ast_runs SET broker_id=? WHERE id=?", brokerId, runId);
+    }
+
+    private void bindManualAttempt(String taskId, int attemptNo) {
+        List<String> operations = jdbc.query("SELECT id FROM ast_task_manual_retries WHERE task_id=? "
+                + "ORDER BY source_version DESC LIMIT 1", (rs, row) -> rs.getString(1), taskId);
+        if (!operations.isEmpty()) {
+            jdbc.update("UPDATE ast_task_manual_retries SET attempt_no=? WHERE id=? AND attempt_no IS NULL",
+                    attemptNo, operations.get(0));
+        }
+    }
+
+    private void restoreWorkflowDependents(TaskData task) {
+        List<String> graphs = jdbc.query("SELECT v.configuration FROM ast_jobs j JOIN ast_runs r ON r.id=j.run_id "
+                + "JOIN ast_workflow_revisions v ON v.workflow_id=r.workflow_id AND v.revision=r.workflow_revision "
+                + "WHERE j.id=?", (rs, row) -> rs.getString(1), task.getJobId());
+        if (graphs.isEmpty()) {
+            return;
+        }
+        String runId = jdbc.queryForObject("SELECT run_id FROM ast_jobs WHERE id=?", String.class, task.getJobId());
+        String node = jdbc.queryForObject("SELECT node_key FROM ast_jobs WHERE id=?", String.class, task.getJobId());
+        JsonNode graph = Json.read(graphs.get(0), JsonNode.class);
+        java.util.Set<String> visited = new java.util.HashSet<>();
+        java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+        queue.add(node);
+        while (!queue.isEmpty()) {
+            String source = queue.removeFirst();
+            for (JsonNode edge : graph.path("edges")) {
+                String target = edge.path("targetNodeKey").asText();
+                if (source.equals(edge.path("sourceNodeKey").asText()) && visited.add(target)) {
+                    queue.addLast(target);
+                    jdbc.update("UPDATE ast_jobs j SET j.status='WAITING',j.error_message=NULL "
+                            + "WHERE j.run_id=? AND j.node_key=? AND j.status='BLOCKED' "
+                            + "AND NOT EXISTS(SELECT 1 FROM ast_tasks t WHERE t.job_id=j.id)", runId, target);
+                }
+            }
+        }
+    }
+
+    private TaskData mapTask(ResultSet rs) throws SQLException {
+        return new TaskData(rs.getString("id"), rs.getString("job_id"), rs.getString("execution_id"),
+                rs.getInt("current_attempt_no"), rs.getString("worker_id"),
+                rs.getString("target_worker_id"), rs.getString("status"),
+                rs.getString("result"), rs.getString("error_message"), rs.getString("error_stack_trace"),
+                time(rs, "created_at_ms"), time(rs, "started_at_ms"), time(rs, "finished_at_ms"),
+                rs.getInt("retry_count"), time(rs, "timeout_at_ms"), time(rs, "cancel_requested_at_ms"),
+                time(rs, "updated_at_ms"), rs.getLong("version"), time(rs, "next_retry_at_ms"), time(rs, "dead_at_ms"),
+                rs.getLong("last_fencing_token"));
+    }
+
+    private static Instant time(ResultSet rs, String column) throws SQLException {
+        Long value = rs.getObject(column, Long.class);
+        return value == null ? null : Instant.ofEpochMilli(value);
+    }
+
+    private String publishedConfiguration(String triggerId, int revision) {
+        return jdbc.queryForObject("SELECT configuration FROM ast_trigger_revisions WHERE trigger_id=? AND revision=?",
+                String.class, triggerId, revision);
+    }
+
+    private RunData createRunRecords(String triggerId, int revision, String occurrenceId, Instant now,
+                                     List<String> broadcastTargets, BucketWriteScope scope) {
+        JsonNode triggerConfiguration = Json.read(publishedConfiguration(triggerId, revision), JsonNode.class);
+        String workflowId = "WORKFLOW".equals(triggerConfiguration.path("targetType").asText("EXECUTOR"))
+                ? triggerConfiguration.path("workflowId").asText() : null;
+        Integer workflowRevision = workflowId == null ? null : triggerConfiguration.path("workflowRevision").asInt();
+        String runId = UUID.randomUUID().toString();
+        String jobId = UUID.randomUUID().toString();
+        boolean emptyBroadcast = broadcastTargets != null && broadcastTargets.isEmpty();
+        int bucketId = occurrenceId == null ? buckets.bucketFor(triggerId)
+                : jdbc.queryForObject("SELECT bucket_id FROM ast_occurrences WHERE id=?", Integer.class, occurrenceId);
+        if (bucketId != scope.getBucketId()) {
+            throw new BrokerFencedException("Run bucket does not match captured scope");
+        }
+        jdbc.update("INSERT INTO ast_runs(id,trigger_id,revision,occurrence_id,workflow_id,workflow_revision,status,created_at_ms,bucket_id,broker_id,owner_epoch) "
+                        + "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                runId, triggerId, revision, occurrenceId, workflowId, workflowRevision,
+                emptyBroadcast ? "FAILED" : "READY", now.toEpochMilli(), bucketId, brokerId, scope.getEpoch());
+        if (workflowId != null) {
+            createWorkflowJobs(runId, workflowId, workflowRevision, now);
+            advanceWorkflow(runId, now);
+            RunData workflowRun = readRun(runId);
+            if (terminal(workflowRun.getStatus())) {
+                String completedJobId = jdbc.queryForObject(
+                        "SELECT id FROM ast_jobs WHERE run_id=? ORDER BY id LIMIT 1", String.class, runId);
+                scheduleFeedback(completedJobId, now);
+            }
+            return workflowRun;
+        }
+        jdbc.update("INSERT INTO ast_jobs(id, run_id, status, error_message) VALUES (?, ?, ?, ?)",
+                jobId, runId, emptyBroadcast ? "FAILED" : "READY", emptyBroadcast ? "Broadcast has no eligible Workers" : null);
+        if (broadcastTargets == null) {
+            insertTask(jobId, null, triggerId, revision, now);
+        } else {
+            for (String targetWorkerId : broadcastTargets.stream().distinct().sorted().toList()) {
+                insertTask(jobId, targetWorkerId, triggerId, revision, now);
+            }
+        }
+        if (emptyBroadcast) {
+            jdbc.update("UPDATE ast_runs SET finished_at_ms=?,feedback_completed_at_ms=?, "
+                            + "schedule_feedback_consumed=(occurrence_id IS NULL) WHERE id=?",
+                    now.toEpochMilli(), now.toEpochMilli(), runId);
+        }
+        return readRun(runId);
+    }
+
+    private void createWorkflowJobs(String runId, String workflowId, int revision, Instant now) {
+        String configuration = jdbc.queryForObject("SELECT configuration FROM ast_workflow_revisions "
+                + "WHERE workflow_id=? AND revision=?", String.class, workflowId, revision);
+        JsonNode graph = Json.read(configuration, JsonNode.class);
+        for (JsonNode node : graph.path("nodes")) {
+            String type = node.path("type").asText();
+            String state = "START".equals(type) ? "SUCCESS" : "WAITING";
+            String executor = "EXECUTOR".equals(type) ? node.path("executor").toString() : null;
+            jdbc.update("INSERT INTO ast_jobs(id,run_id,status,node_key,node_type,configuration,error_message) "
+                            + "VALUES (?,?,?,?,?,?,NULL)", UUID.randomUUID().toString(), runId, state,
+                    node.path("nodeKey").asText(), type, executor);
+        }
+    }
+
+    private void insertTask(String jobId, String targetWorkerId, String triggerId, int revision, Instant now) {
+        jdbc.update("""
+                INSERT INTO ast_tasks(id, job_id, execution_id, target_worker_id, status, created_at_ms, updated_at_ms, timeout_at_ms)
+                SELECT ?, ?, ?, ?, ?, ?, ?, CASE
+                    WHEN COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(configuration, '$.timeoutMillis')) AS SIGNED), 0) > 0
+                    THEN ? + CAST(JSON_UNQUOTE(JSON_EXTRACT(configuration, '$.timeoutMillis')) AS SIGNED)
+                    ELSE NULL END
+                FROM ast_trigger_revisions WHERE trigger_id=? AND revision=?
+                """, UUID.randomUUID().toString(), jobId, UUID.randomUUID().toString(), targetWorkerId,
+                stateMachine.initialState(), now.toEpochMilli(), now.toEpochMilli(), now.toEpochMilli(),
+                triggerId, revision);
+    }
+
+    private void scheduleFeedback(String jobId, Instant completedAt) {
+        jdbc.update("UPDATE ast_runs r JOIN ast_jobs j ON j.run_id=r.id "
+                + "SET r.feedback_completed_at_ms=COALESCE(r.feedback_completed_at_ms, ?), "
+                + "r.schedule_feedback_consumed=IF(r.occurrence_id IS NULL,TRUE,r.schedule_feedback_consumed) "
+                + "WHERE j.id=? AND r.status IN ('SUCCESS','FAILED')", completedAt.toEpochMilli(), jobId);
+    }
+
+    /** Consumes bounded first-completion facts under the Schedule Bucket grant. */
+    public int consumeScheduleFeedback(int limit) {
+        if (limit < 1 || session == null || !session.isValid()) {
+            return 0;
+        }
+        List<FeedbackCandidate> candidates = jdbc.query("""
+                SELECT r.id,s.id,s.trigger_id,s.bucket_id,b.epoch
+                FROM ast_runs r JOIN ast_occurrences o ON o.id=r.occurrence_id
+                JOIN ast_schedules s ON s.id=o.schedule_id JOIN ast_buckets b ON b.id=s.bucket_id
+                WHERE r.schedule_feedback_consumed=FALSE AND r.feedback_completed_at_ms IS NOT NULL
+                  AND b.owner_broker_id=? AND b.owner_instance_id=? AND b.state IN ('ACTIVE','DRAINING')
+                  AND b.lease_expire_at_ms>CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)
+                ORDER BY r.feedback_completed_at_ms,r.id LIMIT ?
+                """, (rs, row) -> new FeedbackCandidate(rs.getString(1), rs.getString(2), rs.getString(3),
+                        new BucketWriteScope(rs.getInt(4), brokerId, session.getInstanceId(), rs.getLong(5))),
+                brokerId, session.getInstanceId(), limit);
+        int consumed = 0;
+        for (FeedbackCandidate candidate : candidates) {
+            try {
+                Boolean applied = transaction.execute(status -> consumeFeedback(candidate));
+                if (Boolean.TRUE.equals(applied)) {
+                    consumed++;
+                }
+            } catch (BrokerFencedException fenced) {
+                // A later owner may safely resume this pending fact.
+            }
+        }
+        return consumed;
+    }
+
+    private boolean consumeFeedback(FeedbackCandidate candidate) {
+        writeGuard().lock(candidate.scope, false);
+        TriggerData trigger = trigger(candidate.triggerId, true);
+        List<FixedDelayContext> schedules = jdbc.query("SELECT s.id,s.interval_ms,s.enabled,? AS trigger_enabled,"
+                        + "s.revision=? AS current_revision FROM ast_schedules s WHERE s.id=? AND s.bucket_id=? FOR UPDATE",
+                (rs, row) -> new FixedDelayContext(rs.getString(1), rs.getLong(2), rs.getBoolean(3),
+                        rs.getBoolean(4), rs.getBoolean(5)), trigger.isEnabled(), trigger.getPublishedRevision(),
+                candidate.scheduleId, candidate.scope.getBucketId());
+        if (schedules.isEmpty()) {
+            return false;
+        }
+        List<Long> completed = jdbc.query("SELECT feedback_completed_at_ms FROM ast_runs WHERE id=? "
+                        + "AND schedule_feedback_consumed=FALSE AND feedback_completed_at_ms IS NOT NULL FOR UPDATE",
+                (rs, row) -> rs.getLong(1), candidate.runId);
+        if (completed.isEmpty()) {
+            return false;
+        }
+        jdbc.update("UPDATE ast_runs SET schedule_feedback_consumed=TRUE WHERE id=? AND schedule_feedback_consumed=FALSE",
+                candidate.runId);
+        FixedDelayContext context = schedules.get(0);
+        String type = jdbc.queryForObject("SELECT type FROM ast_schedules WHERE id=?", String.class, candidate.scheduleId);
+        if ("FIXED_DELAY".equals(type) && context.currentRevision) {
+            Instant completedAt = Instant.ofEpochMilli(completed.get(0));
+            Instant next = completedAt.plusMillis(context.intervalMillis);
+            jdbc.update("UPDATE ast_schedules SET next_fire_time_ms=? WHERE id=?", next.toEpochMilli(), context.id);
+            if (context.scheduleEnabled && context.triggerEnabled) {
+                insertOccurrence(context.id, next, completedAt);
+            }
+        }
+        writeGuard().beforeCommit(candidate.scope, false);
+        return true;
+    }
+
+    private static final class FeedbackCandidate {
+        private final String runId;
+        private final String scheduleId;
+        private final String triggerId;
+        private final BucketWriteScope scope;
+
+        private FeedbackCandidate(String runId, String scheduleId, String triggerId, BucketWriteScope scope) {
+            this.runId = runId;
+            this.scheduleId = scheduleId;
+            this.triggerId = triggerId;
+            this.scope = scope;
+        }
+    }
+
+    /** Repairs only claims whose origin can be proven under this locked, newer Bucket grant. */
+    private boolean recoverOccurrenceBatch(BucketWriteScope scope) {
+        List<String> unproven = jdbc.query("SELECT id FROM ast_occurrences WHERE bucket_id=? "
+                        + "AND status IN ('WAITING','CLAIMED') AND claim_epoch>=? ORDER BY id LIMIT 1",
+                (rs, row) -> rs.getString(1), scope.getBucketId(), scope.getEpoch());
+        if (!unproven.isEmpty()) {
+            return blockedRecovery(scope, "Occurrence claim is not from a previous epoch: " + unproven.get(0));
+        }
+        Integer broken = jdbc.queryForObject("SELECT COUNT(*) FROM ast_occurrences o WHERE o.bucket_id=? "
+                + "AND o.status='TRIGGERED' AND NOT EXISTS(SELECT 1 FROM ast_runs r WHERE r.occurrence_id=o.id)",
+                Integer.class, scope.getBucketId());
+        if (broken == null || broken != 0) {
+            return blockedRecovery(scope, "TRIGGERED occurrence has no Run");
+        }
+        List<String> candidates = jdbc.query("SELECT o.id FROM ast_occurrences o WHERE o.bucket_id=? "
+                        + "AND (o.status='CLAIMED' OR (o.status='WAITING' AND EXISTS "
+                        + "(SELECT 1 FROM ast_runs r WHERE r.occurrence_id=o.id))) ORDER BY o.id LIMIT 16",
+                (rs, row) -> rs.getString(1), scope.getBucketId());
+        for (String id : candidates) {
+            List<String[]> links = jdbc.query("SELECT s.trigger_id,s.id,s.revision FROM ast_occurrences o "
+                            + "JOIN ast_schedules s ON s.id=o.schedule_id WHERE o.id=?",
+                    (rs, row) -> new String[] {rs.getString(1), rs.getString(2), rs.getString(3)}, id);
+            if (links.isEmpty()) {
+                return blockedRecovery(scope, "Occurrence has no Schedule: " + id);
+            }
+            String[] link = links.get(0);
+            trigger(link[0], true);
+            jdbc.query("SELECT id FROM ast_schedules WHERE id=? FOR UPDATE", (rs, row) -> rs.getString(1), link[1]);
+            List<Object[]> occurrences = jdbc.query("SELECT status,claim_epoch,bucket_id FROM ast_occurrences "
+                            + "WHERE id=? AND schedule_id=? FOR UPDATE",
+                    (rs, row) -> new Object[] {rs.getString(1), rs.getObject(2, Long.class), rs.getInt(3)}, id, link[1]);
+            if (occurrences.isEmpty()) {
+                return blockedRecovery(scope, "Occurrence disappeared: " + id);
+            }
+            Object[] occurrence = occurrences.get(0);
+            String state = (String) occurrence[0];
+            Long epoch = (Long) occurrence[1];
+            if ((int) occurrence[2] != scope.getBucketId() || buckets.bucketFor(id) != scope.getBucketId()
+                    || (epoch != null && (epoch < 1 || epoch > scope.getEpoch()))
+                    || ("CLAIMED".equals(state) && (epoch == null || epoch >= scope.getEpoch()))) {
+                return blockedRecovery(scope, "Occurrence claim has no previous grant: " + id);
+            }
+            List<String[]> runs = jdbc.query("SELECT id,trigger_id,revision,bucket_id FROM ast_runs WHERE occurrence_id=?",
+                    (rs, row) -> new String[] {rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)}, id);
+            if (!runs.isEmpty()) {
+                String[] run = runs.get(0);
+                if (runs.size() != 1 || !link[0].equals(run[1]) || !link[2].equals(run[2])
+                        || Integer.parseInt(run[3]) != scope.getBucketId()) {
+                    return blockedRecovery(scope, "Occurrence and Run association mismatch: " + id);
+                }
+                jdbc.query("SELECT id FROM ast_runs WHERE id=? FOR UPDATE", (rs, row) -> rs.getString(1), run[0]);
+                int changed = jdbc.update("UPDATE ast_occurrences SET status='TRIGGERED' "
+                                + "WHERE id=? AND status=? AND claim_epoch <=> ? AND bucket_id=?",
+                        id, state, epoch, scope.getBucketId());
+                if (changed != 1) {
+                    throw new org.springframework.dao.OptimisticLockingFailureException("Occurrence changed: " + id);
+                }
+            } else if ("CLAIMED".equals(state)) {
+                int changed = jdbc.update("UPDATE ast_occurrences SET status='WAITING',claim_epoch=NULL "
+                                + "WHERE id=? AND status='CLAIMED' AND claim_epoch=? AND bucket_id=?",
+                        id, epoch, scope.getBucketId());
+                if (changed != 1) {
+                    throw new org.springframework.dao.OptimisticLockingFailureException("Occurrence changed: " + id);
+                }
+            }
+        }
+        Integer remaining = jdbc.queryForObject("SELECT COUNT(*) FROM ast_occurrences o WHERE o.bucket_id=? "
+                + "AND (o.status='CLAIMED' OR (o.status='WAITING' AND EXISTS "
+                + "(SELECT 1 FROM ast_runs r WHERE r.occurrence_id=o.id)))", Integer.class, scope.getBucketId());
+        return remaining != null && remaining == 0;
+    }
+
+    private boolean blockedRecovery(BucketWriteScope scope, String reason) {
+        System.getLogger(JdbcTaskStore.class.getName()).log(System.Logger.Level.WARNING,
+                "Bucket " + scope.getBucketId() + " recovery blocked: " + reason);
+        return false;
+    }
+
+    private boolean validRecoveryExecution(String runId, BucketWriteScope scope) {
+        List<String> invalid = jdbc.query("""
+                SELECT t.id FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id
+                JOIN ast_runs r ON r.id=j.run_id
+                LEFT JOIN ast_task_attempts a ON a.task_id=t.id AND a.attempt_no=t.current_attempt_no
+                WHERE r.id=? AND (
+                    (t.current_attempt_no>0 AND a.id IS NULL)
+                    OR EXISTS(SELECT 1 FROM ast_task_attempts h WHERE h.task_id=t.id
+                        AND h.attempt_no<>t.current_attempt_no AND h.status NOT IN ('SUCCESS','FAILED','TIMED_OUT','LOST'))
+                    OR (t.status IN ('READY','RETRY_WAIT') AND a.id IS NOT NULL
+                        AND a.status NOT IN ('SUCCESS','FAILED','TIMED_OUT','LOST'))
+                    OR (t.status IN ('DISPATCHING','DISPATCHED','RUNNING','CANCEL_REQUESTED','UNKNOWN') AND (
+                        a.id IS NULL OR a.status<>t.status OR a.worker_id<>t.worker_id OR t.worker_id IS NULL
+                        OR a.fencing_token IS NULL OR a.lease_expire_at_ms IS NULL
+                        OR a.authorizing_bucket_epoch IS NULL OR a.authorizing_bucket_epoch<1
+                        OR a.authorizing_bucket_epoch>r.owner_epoch
+                        OR a.fencing_token<>t.last_fencing_token OR a.finished_at_ms IS NOT NULL
+                        OR a.lease_expire_at_ms<=a.dispatched_at_ms
+                        OR NOT (a.cancel_requested_at_ms <=> t.cancel_requested_at_ms)))
+                ) ORDER BY t.id LIMIT 1
+                """, (rs, row) -> rs.getString(1), runId);
+        return invalid.isEmpty() || blockedRecovery(scope, "Task has no consistent recoverable execution grant: " + invalid.get(0));
+    }
+
+    /** Accepts one bounded batch under the current grant, without replaying an old dispatch. */
+    public boolean recoverOwnedBucket(BucketWriteScope scope) {
+        return Boolean.TRUE.equals(transaction.execute(status -> {
+            writeGuard().lock(scope, false);
+            if (!recoverOccurrenceBatch(scope)) {
+                writeGuard().beforeCommit(scope, false);
+                return false;
+            }
+            Integer inconsistent = jdbc.queryForObject("""
+                    SELECT
+                      (SELECT COUNT(*) FROM ast_jobs j JOIN ast_runs r ON r.id=j.run_id
+                       WHERE r.bucket_id=? AND r.status IN ('SUCCESS','FAILED')
+                         AND j.status NOT IN ('SUCCESS','FAILED','BLOCKED'))
+                    + (SELECT COUNT(*) FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id
+                       JOIN ast_runs r ON r.id=j.run_id WHERE r.bucket_id=?
+                         AND (r.status IN ('SUCCESS','FAILED') OR j.status IN ('SUCCESS','FAILED','BLOCKED'))
+                         AND t.status NOT IN ('SUCCESS','FAILED','DEAD'))
+                    + (SELECT COUNT(*) FROM ast_task_attempts a JOIN ast_tasks t ON t.id=a.task_id
+                       JOIN ast_jobs j ON j.id=t.job_id JOIN ast_runs r ON r.id=j.run_id WHERE r.bucket_id=?
+                         AND (r.status IN ('SUCCESS','FAILED') OR j.status IN ('SUCCESS','FAILED','BLOCKED')
+                              OR t.status IN ('SUCCESS','FAILED','DEAD'))
+                         AND a.status NOT IN ('SUCCESS','FAILED','TIMED_OUT','LOST'))
+                    + (SELECT COUNT(*) FROM ast_jobs j JOIN ast_runs r ON r.id=j.run_id
+                       WHERE r.bucket_id=? AND j.status NOT IN ('SUCCESS','FAILED','BLOCKED')
+                         AND EXISTS(SELECT 1 FROM ast_tasks t WHERE t.job_id=j.id)
+                         AND NOT EXISTS(SELECT 1 FROM ast_tasks t WHERE t.job_id=j.id
+                             AND t.status NOT IN ('SUCCESS','FAILED','DEAD')))
+                    + (SELECT COUNT(*) FROM ast_runs r WHERE r.bucket_id=?
+                         AND r.status NOT IN ('SUCCESS','FAILED')
+                         AND EXISTS(SELECT 1 FROM ast_jobs j WHERE j.run_id=r.id)
+                         AND NOT EXISTS(SELECT 1 FROM ast_jobs j WHERE j.run_id=r.id
+                             AND j.status NOT IN ('SUCCESS','FAILED','BLOCKED')))
+                    """, Integer.class, scope.getBucketId(), scope.getBucketId(), scope.getBucketId(),
+                    scope.getBucketId(), scope.getBucketId());
+            if (inconsistent == null || inconsistent != 0) {
+                writeGuard().beforeCommit(scope, false);
+                System.getLogger(JdbcTaskStore.class.getName()).log(System.Logger.Level.WARNING,
+                        "Bucket " + scope.getBucketId() + " recovery blocked: inconsistent parent/child completion facts=" + inconsistent);
+                return false;
+            }
+            List<String> runs = jdbc.query("SELECT r.id FROM ast_runs r WHERE r.bucket_id=? "
+                            + "AND r.status NOT IN ('SUCCESS','FAILED') AND (r.broker_id IS NULL OR r.broker_id<>? "
+                            + "OR r.owner_epoch IS NULL OR r.owner_epoch<>? "
+                            + "OR EXISTS (SELECT 1 FROM ast_jobs j JOIN ast_tasks t ON t.job_id=j.id "
+                            + "WHERE j.run_id=r.id AND t.status IN ('DISPATCHING','DISPATCHED','RUNNING','CANCEL_REQUESTED'))) "
+                            + "ORDER BY r.id LIMIT 1",
+                    (rs, row) -> rs.getString(1), scope.getBucketId(), brokerId, scope.getEpoch());
+            if (!runs.isEmpty()) {
+                String runId = runs.get(0);
+                List<String[]> original = jdbc.query("SELECT broker_id,owner_epoch FROM ast_runs WHERE id=? FOR UPDATE",
+                        (rs, row) -> new String[] {rs.getString(1), rs.getString(2)}, runId);
+                if (original.isEmpty() || original.get(0)[0] == null || original.get(0)[1] == null
+                        || Long.parseLong(original.get(0)[1]) > scope.getEpoch()
+                        || (Long.parseLong(original.get(0)[1]) == scope.getEpoch()
+                            && !brokerId.equals(original.get(0)[0]))) {
+                    writeGuard().beforeCommit(scope, false);
+                    return blockedRecovery(scope, "Run has no provable previous grant: " + runId);
+                }
+                if (!validRecoveryExecution(runId, scope)) {
+                    writeGuard().beforeCommit(scope, false);
+                    return false;
+                }
+                int accepted = jdbc.update("UPDATE ast_runs SET broker_id=?,owner_epoch=? "
+                                + "WHERE id=? AND broker_id=? AND owner_epoch=?",
+                        brokerId, scope.getEpoch(), runId, original.get(0)[0], Long.parseLong(original.get(0)[1]));
+                // An unchanged current tuple is valid when resuming the remaining Tasks of a batch.
+                if (accepted != 1 && !(brokerId.equals(original.get(0)[0])
+                        && Long.parseLong(original.get(0)[1]) == scope.getEpoch())) {
+                    throw new org.springframework.dao.OptimisticLockingFailureException("Run grant changed: " + runId);
+                }
+                List<TaskData> active = jdbc.query("SELECT t.* FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id "
+                                + "WHERE j.run_id=? AND t.status IN ('DISPATCHING','DISPATCHED','RUNNING','CANCEL_REQUESTED') "
+                                + "ORDER BY t.id LIMIT 16", (rs, row) -> mapTask(rs), runId);
+                for (TaskData task : active) {
+                    TaskTransitionResult result = applyTaskEvent(TaskEvent.local(TaskEvent.Type.RESTART_UNKNOWN,
+                            task, task.getWorkerId(), databaseTime(), "Broker execution ownership changed").withScope(scope));
+                    if (!result.isApplied()) {
+                        throw new IllegalStateException("Cannot safely recover Task " + task.getId());
+                    }
+                }
+                String previousStatus = jdbc.queryForObject("SELECT status FROM ast_runs WHERE id=?", String.class, runId);
+                String workflow = jdbc.queryForObject("SELECT workflow_id FROM ast_runs WHERE id=?", String.class, runId);
+                if (workflow != null) {
+                    String recoveredStatus = advanceWorkflow(runId, databaseTime());
+                    if (!terminal(previousStatus) && terminal(recoveredStatus)) {
+                        String jobId = jdbc.queryForObject("SELECT id FROM ast_jobs WHERE run_id=? ORDER BY id LIMIT 1", String.class, runId);
+                        scheduleFeedback(jobId, databaseTime());
+                    }
+                }
+            }
+            List<String> pending = jdbc.query("SELECT r.id FROM ast_runs r WHERE r.bucket_id=? "
+                            + "AND r.status NOT IN ('SUCCESS','FAILED') AND (r.broker_id IS NULL OR r.broker_id<>? "
+                            + "OR r.owner_epoch IS NULL OR r.owner_epoch<>? "
+                            + "OR EXISTS (SELECT 1 FROM ast_jobs j JOIN ast_tasks t ON t.job_id=j.id "
+                            + "WHERE j.run_id=r.id AND t.status IN ('DISPATCHING','DISPATCHED','RUNNING','CANCEL_REQUESTED'))) "
+                            + "LIMIT 1", (rs, row) -> rs.getString(1), scope.getBucketId(), brokerId, scope.getEpoch());
+            writeGuard().beforeCommit(scope, false);
+            return pending.isEmpty();
+        }));
+    }
+
+    /** Safe restart work; tasks that might have reached a Worker are never included here. */
+    public List<RunData> readyRuns(int limit) {
+        List<ScopedTaskCandidate> candidates = scopedTasks("t.status='READY' ORDER BY t.id LIMIT ?", limit);
+        java.util.Map<String, RunData> runs = new java.util.LinkedHashMap<>();
+        for (ScopedTaskCandidate candidate : candidates) {
+            RunData run = runForTask(candidate.getTask().getId());
+            runs.putIfAbsent(run.getId(), run.withScope(candidate.getScope()));
+        }
+        return List.copyOf(runs.values());
+    }
+
+    public String getBrokerId() {
+        return brokerId;
+    }
+
+    /** Checks the local gate for a previously captured scope before an external side effect. */
+    public boolean isScopeCurrent(BucketWriteScope scope) {
+        return scope != null && session != null && session.isValid() && permitted.getAsBoolean()
+                && authorization != null && authorization.isCurrent(scope);
+    }
+
+    /** Captures a local grant for a new admission; the write transaction must still verify ACTIVE. */
+    public BucketWriteScope admissionScope(int bucketId) {
+        return writeGuard().requireScope(bucketId, true);
+    }
+
+    private void insertOccurrence(String scheduleId, Instant fireTime, Instant now) {
+        String id = UUID.randomUUID().toString();
+        jdbc.update("INSERT IGNORE INTO ast_occurrences(id,schedule_id,fire_time_ms,status,created_at_ms,bucket_id) "
+                        + "VALUES (?,?,?,'WAITING',?,?)", id, scheduleId, fireTime.toEpochMilli(), now.toEpochMilli(),
+                buckets.bucketFor(id));
+    }
+
+    private ScheduleData mapSchedule(ResultSet rs) throws SQLException {
+        return new ScheduleData(rs.getString("id"), rs.getString("trigger_id"), rs.getInt("revision"),
+                rs.getString("type"), rs.getString("cron_expression"), rs.getString("time_zone"),
+                rs.getObject("interval_ms", Long.class), rs.getLong("initial_delay_ms"), rs.getBoolean("enabled"),
+                time(rs, "next_fire_time_ms"), snapshotScope(rs.getInt("bucket_id"),
+                        rs.getString("scope_instance"), rs.getLong("scope_epoch")));
+    }
+
+    private BucketWriteScope snapshotScope(int bucketId, String instanceId, long epoch) {
+        if (session == null || authorization == null || instanceId == null || epoch <= 0
+                || !session.getInstanceId().equals(instanceId)) {
+            return null;
+        }
+        BucketWriteScope scope = new BucketWriteScope(bucketId, brokerId, instanceId, epoch);
+        return authorization.isCurrent(scope) ? scope : null;
+    }
+
+    private static final class OccurrenceCandidate {
+        private final String id;
+        private final BucketWriteScope scope;
+
+        private OccurrenceCandidate(String id, BucketWriteScope scope) {
+            this.id = id;
+            this.scope = scope;
+        }
+    }
+
+    private static Long millis(Instant value) {
+        return value == null ? null : value.toEpochMilli();
+    }
+
+    private void requireExisting(int count, String type, String id) {
+        if (count == 0) {
+            throw new NoSuchElementException(type + " not found: " + id);
+        }
+    }
+
+    private static final class ScheduleRunContext {
+        private final String triggerId;
+        private final int revision;
+
+        private ScheduleRunContext(String triggerId, int revision) {
+            this.triggerId = triggerId;
+            this.revision = revision;
+        }
+    }
+
+    private static final class WorkflowRunContext {
+        private final String workflowId;
+        private final int workflowRevision;
+        private final String configuration;
+
+        private WorkflowRunContext(String workflowId, int workflowRevision, String configuration) {
+            this.workflowId = workflowId;
+            this.workflowRevision = workflowRevision;
+            this.configuration = configuration;
+        }
+    }
+
+    private static final class FixedDelayContext {
+        private final String id;
+        private final long intervalMillis;
+        private final boolean scheduleEnabled;
+        private final boolean triggerEnabled;
+        private final boolean currentRevision;
+
+        private FixedDelayContext(String id, long intervalMillis, boolean scheduleEnabled,
+                                  boolean triggerEnabled, boolean currentRevision) {
+            this.id = id;
+            this.intervalMillis = intervalMillis;
+            this.scheduleEnabled = scheduleEnabled;
+            this.triggerEnabled = triggerEnabled;
+            this.currentRevision = currentRevision;
+        }
+    }
+
+}

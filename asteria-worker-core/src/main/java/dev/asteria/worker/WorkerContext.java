@@ -1,0 +1,94 @@
+package dev.asteria.worker;
+
+import dev.asteria.common.thread.NamedThreads;
+
+import java.util.Objects;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+/** Owns the one bounded execution pool shared by all connections of a Worker. */
+public final class WorkerContext implements AutoCloseable {
+    private final ExecutorRegistry executors;
+    private final ThreadPoolExecutor pool;
+    private final int queueCapacity;
+
+    public WorkerContext(ExecutorRegistry executors, int maxConcurrency, int queueCapacity) {
+        this.executors = Objects.requireNonNull(executors);
+        if (maxConcurrency <= 0 || queueCapacity < 0) {
+            throw new IllegalArgumentException("Concurrency must be positive and queue capacity nonnegative");
+        }
+        this.queueCapacity = queueCapacity == 0 ? maxConcurrency : queueCapacity;
+        pool = new ThreadPoolExecutor(maxConcurrency, maxConcurrency, 0, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(this.queueCapacity), new NamedThreads("worker-execute"),
+                new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    public ExecutorRegistry getExecutors() {
+        return executors;
+    }
+
+    public int getMaxConcurrency() {
+        return pool.getMaximumPoolSize();
+    }
+
+    public int getQueueCapacity() {
+        return queueCapacity;
+    }
+
+    /** A best-effort capacity snapshot, never an execution reservation. */
+    public Capacity capacity() {
+        int queued = pool.getQueue().size();
+        return new Capacity(pool.getActiveCount(), queued, queueCapacity - queued);
+    }
+
+    /** Submits work to the shared bounded execution pool, rejecting when full or closed. */
+    public void execute(Runnable work) {
+        pool.execute(work);
+    }
+
+    /** Removes a task only while it remains queued; a false result means it may already be running. */
+    public boolean removeQueued(Runnable work) {
+        return pool.remove(work);
+    }
+
+    @Override
+    public void close() {
+        pool.shutdownNow();
+        try {
+            if (!pool.awaitTermination(5, TimeUnit.SECONDS)) {
+                System.getLogger(WorkerContext.class.getName()).log(System.Logger.Level.WARNING,
+                        "Worker execution threads have not terminated");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    public static final class Capacity {
+        private final int activeCount;
+        private final int queuedCount;
+        private final int availableQueueSlots;
+
+        public Capacity(
+                int activeCount,
+                int queuedCount,
+                int availableQueueSlots) {
+            this.activeCount = activeCount;
+            this.queuedCount = queuedCount;
+            this.availableQueueSlots = availableQueueSlots;
+        }
+
+        public int getActiveCount() {
+            return activeCount;
+        }
+
+        public int getQueuedCount() {
+            return queuedCount;
+        }
+
+        public int getAvailableQueueSlots() {
+            return availableQueueSlots;
+        }
+    }
+}

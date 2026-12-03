@@ -1,0 +1,8 @@
+# Copy per instance to /etc/asteria/worker-a.properties and give each Worker a unique ID.
+asteria.worker.worker-id=worker-a
+asteria.worker.application-name=phase1-demo
+asteria.worker.brokers=127.0.0.1:9081,127.0.0.1:9082
+asteria.worker.max-concurrency=2
+asteria.worker.queue-capacity=4
+asteria.worker.lease-renew-ratio=0.3333333333333333
+# Cross-host: replace both endpoints with reachable Broker private addresses.
