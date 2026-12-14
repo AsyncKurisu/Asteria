@@ -17,6 +17,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
@@ -41,6 +42,10 @@ class LeaseRenewalWorkerTest {
             assertEquals(MessageType.TASK_SUCCESS, harness.finished.poll(3, TimeUnit.SECONDS));
             assertNull(harness.finished.poll(300, TimeUnit.MILLISECONDS),
                     "A fully correlated BROKER_FENCED response is not retried");
+            long before = harness.heartbeat.get().getMetrics().path("sequence").asLong();
+            await(() -> harness.heartbeat.get().getMetrics().path("sequence").asLong() > before);
+            assertEquals(0, harness.heartbeat.get().getMetrics().path("sampleCount").asInt(-1),
+                    "A known loss of authority cannot count as a successful sample");
         }
     }
 
@@ -209,6 +214,7 @@ class LeaseRenewalWorkerTest {
         private final CountDownLatch exit = new CountDownLatch(1);
         private final LinkedBlockingQueue<LeaseRenew> renewals = new LinkedBlockingQueue<>();
         private final LinkedBlockingQueue<MessageType> finished = new LinkedBlockingQueue<>();
+        private final AtomicReference<Heartbeat> heartbeat = new AtomicReference<>();
         private final WorkerContext context;
         private final RpcServer broker;
         private final WorkerRuntime worker;
@@ -223,6 +229,7 @@ class LeaseRenewalWorkerTest {
                     return CompletableFuture.completedFuture(new RegisterAck(true, null, "app", "broker"));
                 }
                 if (request.getType() == MessageType.HEARTBEAT) {
+                    heartbeat.set((Heartbeat) request.getPayload());
                     return CompletableFuture.completedFuture(new HeartbeatAck(true, null));
                 }
                 if (request.getType() == MessageType.LEASE_RENEW) {

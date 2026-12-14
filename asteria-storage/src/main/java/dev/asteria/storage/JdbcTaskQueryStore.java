@@ -103,13 +103,17 @@ public final class JdbcTaskQueryStore {
     }
 
     private static TaskDetails details(ResultSet rs) throws SQLException {
+        String delayReason = rs.getString("delay_reason");
+        String rejectionReason = rs.getString("rejection_reason");
         TaskData task = new TaskData(rs.getString("id"), rs.getString("job_id"), rs.getString("execution_id"),
                 rs.getInt("current_attempt_no"), rs.getString("worker_id"), rs.getString("target_worker_id"),
                 rs.getString("status"), rs.getString("result"), rs.getString("error_message"),
                 rs.getString("error_stack_trace"), time(rs, "created_at_ms"), time(rs, "started_at_ms"),
                 time(rs, "finished_at_ms"), rs.getInt("retry_count"), time(rs, "timeout_at_ms"),
                 time(rs, "cancel_requested_at_ms"), time(rs, "updated_at_ms"), rs.getLong("version"),
-                time(rs, "next_retry_at_ms"), time(rs, "dead_at_ms"), rs.getLong("last_fencing_token"));
+                time(rs, "next_retry_at_ms"), time(rs, "dead_at_ms"), rs.getLong("last_fencing_token"),
+                time(rs, "next_dispatch_at_ms"), delayReason == null ? null : DelayReason.valueOf(delayReason),
+                rs.getLong("delay_count"), rejectionReason == null ? null : RejectionReason.valueOf(rejectionReason));
         ManualRetryData manual = rs.getString("manual_id") == null ? null : new ManualRetryData(
                 rs.getString("manual_id"), task.getId(), time(rs, "requested_at_ms"),
                 rs.getString("manual_broker_id"), rs.getString("previous_broker_id"), rs.getString("reason"),

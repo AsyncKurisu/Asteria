@@ -15,7 +15,7 @@ class JdbcBucketFailoverIT {
         for (String corrupt : List.of("UPDATE ast_jobs SET status='RUNNING'", "UPDATE ast_tasks SET status='READY'",
                 "UPDATE ast_tasks SET status='UNKNOWN'", "UPDATE ast_task_attempts SET status='RUNNING'")) {
             // Current runtime Session APIs require the current migration schema.
-            try (FailoverTestSchema schema = new FailoverTestSchema("19")) {
+            try (FailoverTestSchema schema = new FailoverTestSchema("21")) {
                 JdbcBucketStore store = new JdbcBucketStore(schema.source);
                 store.initialize(64, List.of("a"));
                 schema.jdbc.update("UPDATE ast_buckets SET epoch=4");

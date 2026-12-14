@@ -26,7 +26,8 @@ import java.time.Clock;
 import java.time.Duration;
 
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties(BrokerProperties.class)
+@EnableConfigurationProperties({BrokerProperties.class, AdaptiveSchedulerProperties.class,
+        AdmissionSchedulerProperties.class})
 public class BrokerConfiguration {
     /** Bounds pool acquisition before Flyway or the Broker session first uses the shared pool. */
     @Bean
@@ -113,13 +114,15 @@ public class BrokerConfiguration {
 
     @Bean(destroyMethod = "close")
     BrokerSession brokerSession(JdbcBucketStore buckets, BrokerProperties properties,
-                                org.springframework.core.env.Environment environment) {
+                                org.springframework.core.env.Environment environment,
+                                AdmissionSchedulerProperties admission) {
         String address = properties.getHttpAddress() == null
                 ? "http://127.0.0.1:" + environment.getProperty("server.port", "8081")
                 : properties.getHttpAddress();
         BrokerSession session = buckets.openSession(properties.getId(), address);
         try {
-            buckets.initializeForSession(properties.getBucketCount(), properties.getInitialBrokerIds(), session);
+            buckets.initializeForSession(properties.getBucketCount(), properties.getInitialBrokerIds(), session,
+                    admission.getMaxDelayedTasks());
             return session;
         } catch (RuntimeException failure) {
             session.close();
@@ -149,8 +152,9 @@ public class BrokerConfiguration {
 
     @Bean
     JdbcTaskStore taskStore(DataSource source, BrokerProperties properties, BrokerSession session,
-                            BucketLeaseManager authorization) {
-        return new JdbcTaskStore(source, session, authorization, properties.getLeaseDuration());
+                            BucketLeaseManager authorization, AdmissionSchedulerProperties admission) {
+        return new JdbcTaskStore(source, session, authorization, properties.getLeaseDuration(),
+                admission.settings().isEnabled(), admission.getMaxDelayCount());
     }
 
     @Bean(destroyMethod = "close")
@@ -160,9 +164,17 @@ public class BrokerConfiguration {
     }
 
     @Bean(destroyMethod = "close")
-    TaskService taskService(JdbcTaskStore store, WorkerRegistry registry, BrokerProperties properties) {
+    TaskService taskService(JdbcTaskStore store, WorkerRegistry registry, BrokerProperties properties,
+                            AdaptiveSchedulerProperties adaptive, AdmissionSchedulerProperties admission,
+                            dev.asteria.broker.task.AdmissionMetrics metrics) {
         return new TaskService(store, registry, Clock.systemUTC(), properties.getRequestTimeout(),
-                properties.getStopConfirmationTimeout());
+                properties.getStopConfirmationTimeout(), adaptive.settings(), admission.settings(), admission.delaySettings(),
+                metrics);
+    }
+
+    @Bean
+    dev.asteria.broker.task.AdmissionMetrics admissionMetrics() {
+        return new dev.asteria.broker.task.AdmissionMetrics();
     }
 
     @Bean(destroyMethod = "close")

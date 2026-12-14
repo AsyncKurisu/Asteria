@@ -7,11 +7,198 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /** Real ownership transactions; each scenario owns its schema and stable identity locks. */
 class BrokerExecutionRecoveryStoreIT {
+    @Test
+    void queueRejectionCommitsOnceAndFailoverPreservesTheDelayBudget() throws Exception {
+        try (Fixture fixture = new Fixture(1)) {
+            RunData run = fixture.run(null);
+            TaskData assigned = fixture.allocate(fixture.first, task(run), "worker");
+            TaskEvent refusal = TaskEvent.workerCapacityRejected(assigned, Duration.ofMillis(250));
+            assertEquals(1, race(fixture.first, refusal, refusal));
+            RunData waiting = fixture.first.store.getRun(run.getId());
+            TaskData delayed = task(waiting);
+            assertEquals("READY", waiting.getStatus());
+            assertEquals("READY", waiting.getJobs().get(0).getStatus());
+            assertEquals("DELAYED", delayed.getStatus());
+            assertEquals(1, delayed.getDelayCount());
+            assertEquals(0, delayed.getRetryCount());
+            assertEquals(1, fixture.first.store.delayedTaskCount());
+            TaskAttempt original = fixture.attempts().find(assigned.getId(), 1).orElseThrow();
+            assertEquals("REJECTED_BEFORE_START", original.getErrorCode());
+            assertNull(original.getStartedTime());
+            assertEquals(assigned.getLastFencingToken(), original.getFencingToken());
+
+            Owner next = fixture.takeover("p4m4-b");
+            assertTrue(next.store.recoverOwnedBucket(next.scope));
+            assertTrue(fixture.ownership.activate(next.scope, next.session).isApplied());
+            assertEquals("BROKER_FENCED",
+                    next.store.applyTaskEvent(refusal.withScope(fixture.first.scope)).getRejectionCode());
+            makeDue(fixture, delayed);
+            TaskData due = task(next.store.getRun(run.getId()));
+            TaskTransitionResult released = next.store.applyTaskEvent(TaskEvent.local(TaskEvent.Type.DELAY_DUE,
+                    due, null, Instant.EPOCH, null).withScope(next.scope));
+            assertTrue(released.isApplied());
+            assertEquals(0, next.store.delayedTaskCount());
+            TaskData assignedAgain = fixture.allocate(next, released.getTask(), "worker");
+            TaskTransitionResult terminal = next.store.applyTaskEvent(
+                    TaskEvent.workerCapacityRejected(assignedAgain, Duration.ofMillis(250)).withScope(next.scope));
+            assertTrue(terminal.isApplied());
+            assertEquals("DEAD", terminal.getTask().getStatus());
+            assertEquals(RejectionReason.CAPACITY_DELAY_LIMIT_EXHAUSTED, terminal.getTask().getRejectionReason());
+            assertEquals(assigned.getExecutionId(), terminal.getTask().getExecutionId());
+            assertEquals(0, terminal.getTask().getRetryCount());
+            assertEquals(1, terminal.getTask().getDelayCount());
+            assertEquals(2, terminal.getAttempt().getAttemptNo());
+            assertEquals(original.getErrorCode(), fixture.attempts().find(assigned.getId(), 1).orElseThrow().getErrorCode());
+        }
+    }
+
+    @Test
+    void queueRejectionCompetesWithStartAndRollsBackIfAggregationFails() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            RunData run = fixture.run(null);
+            TaskData assigned = fixture.allocate(fixture.first, task(run), "worker");
+            TaskEvent refusal = TaskEvent.workerCapacityRejected(assigned, Duration.ofMillis(250));
+            fixture.db.jdbc.execute("""
+                    CREATE TRIGGER worker_capacity_abort BEFORE UPDATE ON ast_jobs FOR EACH ROW
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test failure after writing the Attempt and slot'
+                    """);
+            try {
+                assertThrows(org.springframework.dao.DataAccessException.class,
+                        () -> fixture.first.store.applyTaskEvent(refusal.withScope(fixture.first.scope)));
+                assertEquals("DISPATCHING", task(fixture.first.store.getRun(run.getId())).getStatus());
+                assertEquals(AttemptStatus.DISPATCHING,
+                        fixture.attempts().find(assigned.getId(), 1).orElseThrow().getStatus());
+                assertEquals(0, fixture.first.store.delayedTaskCount());
+            } finally {
+                fixture.db.jdbc.execute("DROP TRIGGER worker_capacity_abort");
+            }
+            assertEquals(1, race(fixture.first, refusal, report(TaskEvent.Type.STARTED, assigned, null)));
+            TaskData settled = task(fixture.first.store.getRun(run.getId()));
+            assertTrue(List.of("DELAYED", "RUNNING").contains(settled.getStatus()));
+            assertEquals(0, settled.getRetryCount());
+            assertEquals("DELAYED".equals(settled.getStatus()) ? 1 : 0, fixture.first.store.delayedTaskCount());
+        }
+    }
+
+    @Test
+    void concurrentAdmissionsUseOneSlotAndTheOtherTaskEndsWithoutAnAttempt() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.buckets.initializeForSession(64, List.of("p4m4-a"), fixture.first.session, 64);
+            RunData firstRun = fixture.run(null);
+            RunData secondRun = fixture.run(null);
+            TaskData first = task(firstRun);
+            TaskData second = task(secondRun);
+            assertEquals(2, race(fixture.first,
+                    TaskEvent.capacityDelay(first, DelayReason.TEMPORARILY_OVERLOADED, Duration.ofSeconds(30)),
+                    TaskEvent.capacityDelay(second, DelayReason.TEMPORARILY_OVERLOADED, Duration.ofSeconds(30))));
+
+            TaskData firstAfter = task(fixture.first.store.getRun(firstRun.getId()));
+            TaskData secondAfter = task(fixture.first.store.getRun(secondRun.getId()));
+            assertEquals(java.util.Set.of("DELAYED", "DEAD"),
+                    java.util.Set.of(firstAfter.getStatus(), secondAfter.getStatus()));
+            TaskData delayed = "DELAYED".equals(firstAfter.getStatus()) ? firstAfter : secondAfter;
+            TaskData dead = delayed == firstAfter ? secondAfter : firstAfter;
+            assertEquals(RejectionReason.DELAYED_BACKLOG_FULL, dead.getRejectionReason());
+            assertEquals(0, dead.getRetryCount());
+            assertTrue(fixture.attempts().listByTask(dead.getId()).isEmpty());
+            assertEquals(1, fixture.delayedCount());
+            assertThrows(DelayedBacklogFullException.class, () -> fixture.run(null));
+            assertEquals(2, fixture.db.jdbc.queryForObject("SELECT COUNT(*) FROM ast_runs", Integer.class));
+
+            TaskEvent cancel = TaskEvent.local(TaskEvent.Type.CANCEL_DELAYED, delayed, null, Instant.EPOCH, null)
+                    .withScope(fixture.first.scope);
+            assertTrue(fixture.first.store.applyTaskEvent(cancel).isApplied());
+            assertFalse(fixture.first.store.applyTaskEvent(cancel).isApplied());
+            assertEquals(0, fixture.delayedCount());
+            var replay = fixture.first.store.applyTaskEvent(TaskEvent.manualRetry(dead, dead.getVersion(),
+                    Instant.now(), "capacity returned", null).withScope(fixture.first.scope));
+            assertTrue(replay.isApplied(), replay.getMessage());
+            assertEquals("READY", replay.getTask().getStatus());
+            assertNull(replay.getTask().getRejectionReason());
+            assertEquals(dead.getExecutionId(), replay.getTask().getExecutionId());
+            assertEquals(0, replay.getTask().getCurrentAttemptNo());
+            assertEquals(0, fixture.delayedCount());
+            assertTrue(fixture.db.jdbc.queryForObject("SELECT previous_error_message FROM ast_task_manual_retries "
+                    + "WHERE task_id=?", String.class, dead.getId()).contains("DELAYED_BACKLOG_FULL"));
+            assertNotNull(fixture.run(null));
+        }
+    }
+
+    @Test
+    void failedTaskCommitRollsBackSlotAndAnotherBucketCanProceedIndependently() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.buckets.initializeForSession(64, List.of("p4m4-a"), fixture.first.session, 64);
+            RunData run = fixture.run(null);
+            TaskData ready = task(run);
+            fixture.db.jdbc.execute("""
+                    CREATE TRIGGER p5m4_reject_slot BEFORE UPDATE ON ast_buckets FOR EACH ROW
+                    BEGIN
+                        IF NEW.delayed_task_count > OLD.delayed_task_count THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test-owned failure during delay write';
+                        END IF;
+                    END
+                    """);
+            try {
+                assertThrows(org.springframework.dao.DataAccessException.class, () -> fixture.delay(ready));
+                assertEquals("READY", task(fixture.first.store.getRun(run.getId())).getStatus());
+                assertEquals(0, fixture.delayedCount());
+            } finally {
+                fixture.db.jdbc.execute("DROP TRIGGER p5m4_reject_slot");
+            }
+
+            String trigger;
+            do {
+                trigger = fixture.first.store.createTrigger("other", Instant.now());
+            } while (fixture.buckets.bucketFor(trigger) == fixture.first.scope.getBucketId());
+            int otherBucket = fixture.buckets.bucketFor(trigger);
+            Owner other = new Owner(fixture, fixture.first.session, fixture.ownership.bindInitialOwnership(
+                    fixture.ownership.getOwnership(otherBucket), fixture.first.session).getOwnership());
+            assertTrue(fixture.ownership.activate(other.scope, other.session).isApplied());
+            other.store.saveDraft(trigger, "{}", Instant.now());
+            other.store.publish(trigger, ignored -> { }, Instant.now());
+            other.store.setEnabled(trigger, true, Instant.now());
+            TaskData delayed = fixture.delay(ready);
+            fixture.db.jdbc.execute("""
+                    CREATE TRIGGER p5m4_reject_aggregate BEFORE UPDATE ON ast_jobs FOR EACH ROW
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test-owned failure after releasing slot'
+                    """);
+            try {
+                TaskEvent cancel = TaskEvent.local(TaskEvent.Type.CANCEL_DELAYED, delayed, null, Instant.EPOCH, null)
+                        .withScope(fixture.first.scope);
+                assertThrows(org.springframework.dao.DataAccessException.class,
+                        () -> fixture.first.store.applyTaskEvent(cancel));
+                assertEquals("DELAYED", task(fixture.first.store.getRun(run.getId())).getStatus());
+                assertEquals(1, fixture.delayedCount());
+            } finally {
+                fixture.db.jdbc.execute("DROP TRIGGER p5m4_reject_aggregate");
+            }
+            try (var lock = fixture.db.source.getConnection()) {
+                lock.setAutoCommit(false);
+                try (var statement = lock.prepareStatement("SELECT id FROM ast_buckets WHERE id=? FOR UPDATE")) {
+                    statement.setInt(1, fixture.first.scope.getBucketId());
+                    try (var row = statement.executeQuery()) {
+                        assertTrue(row.next());
+                        TaskData independent = task(other.store.createRun(trigger, Instant.now()));
+                        assertTrue(other.store.applyTaskEvent(TaskEvent.capacityDelay(independent,
+                                DelayReason.TEMPORARILY_OVERLOADED, Duration.ofSeconds(30))
+                                .withScope(other.scope)).isApplied());
+                    }
+                } finally {
+                    lock.rollback();
+                }
+            }
+            assertEquals(1, fixture.delayedCount());
+        }
+    }
+
     @Test
     void normalClaimRecordsItsGrantAndCommitsOneTriggeredRoot() {
         try (Fixture fixture = new Fixture()) {
@@ -77,6 +264,138 @@ class BrokerExecutionRecoveryStoreIT {
             assertEquals(1, fixture.db.jdbc.queryForObject("SELECT COUNT(*) FROM ast_runs", Integer.class));
             assertEquals(1, fixture.db.jdbc.queryForObject("SELECT COUNT(*) FROM ast_tasks", Integer.class));
             assertEquals(0, fixture.attempts().listByTask(task.getId()).size());
+        }
+    }
+
+    @Test
+    void delayedTaskSurvivesTakeoverAndOnlyCurrentGrantReleasesTheSameVersionOnce() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            RunData run = fixture.run(null);
+            TaskData ready = task(run);
+            TaskData delayed = fixture.delay(ready);
+            assertEquals("DELAYED", delayed.getStatus());
+            assertEquals(1L, delayed.getDelayCount());
+            assertEquals(ready.getExecutionId(), delayed.getExecutionId());
+            assertNotNull(delayed.getNextDispatchAt());
+            assertEquals("READY", fixture.first.store.getRun(run.getId()).getStatus());
+            assertTrue(fixture.first.store.dueDelayedTaskCandidates(fixture.first.store.databaseObservationTime(),
+                    null, null, 10).isEmpty());
+            assertFalse(fixture.first.store.applyTaskEvent(TaskEvent.local(TaskEvent.Type.DELAY_DUE,
+                    delayed, null, delayed.getNextDispatchAt(), null).withScope(fixture.first.scope)).isApplied(),
+                    "Moving the caller's clock forward must not release an unexpired delay");
+
+            Owner next = fixture.takeover("p4m4-b");
+            assertTrue(next.store.recoverOwnedBucket(next.scope));
+            assertEquals(delayed.getNextDispatchAt(), task(next.store.getRun(run.getId())).getNextDispatchAt());
+            fixture.db.jdbc.update("UPDATE ast_tasks SET next_dispatch_at_ms=" + FailoverTestSchema.NOW
+                    + "-1 WHERE id=?", delayed.getId());
+            assertTrue(next.store.dueDelayedTaskCandidates(next.store.databaseObservationTime(), null, null, 10).isEmpty());
+            assertTrue(fixture.ownership.activate(next.scope, next.session).isApplied());
+            ScopedTaskCandidate candidate = next.store.dueDelayedTaskCandidates(next.store.databaseObservationTime(),
+                    null, null, 10).get(0);
+            TaskEvent release = TaskEvent.local(TaskEvent.Type.DELAY_DUE, candidate.getTask(), null,
+                    Instant.EPOCH, null);
+            assertEquals("BROKER_FENCED", fixture.first.store.applyTaskEvent(
+                    release.withScope(fixture.first.scope)).getRejectionCode());
+            assertEquals(1, fixture.delayedCount());
+
+            assertEquals(1, race(next, release, release));
+            assertEquals(0, fixture.delayedCount());
+            TaskData resumed = task(next.store.getRun(run.getId()));
+            assertEquals("READY", resumed.getStatus());
+            assertNull(resumed.getNextDispatchAt());
+            assertEquals(delayed.getVersion() + 1, resumed.getVersion());
+            assertEquals(0, resumed.getCurrentAttemptNo());
+            assertEquals(0, resumed.getRetryCount());
+            assertTrue(fixture.attempts().listByTask(ready.getId()).isEmpty());
+            assertFalse(next.store.applyTaskEvent(TaskEvent.capacityDelay(ready,
+                    DelayReason.TEMPORARILY_OVERLOADED, Duration.ofMillis(1)).withScope(next.scope)).isApplied());
+        }
+    }
+
+    @Test
+    void releaseAndInternalCancellationOnlyApplyToOneDelayedVersion() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            RunData run = fixture.run(null);
+            fixture.delay(task(run));
+            makeDue(fixture, task(run));
+            TaskData delayed = task(fixture.first.store.getRun(run.getId()));
+            assertEquals(1, race(fixture.first,
+                    TaskEvent.local(TaskEvent.Type.DELAY_DUE, delayed, null, Instant.EPOCH, null),
+                    TaskEvent.local(TaskEvent.Type.CANCEL_DELAYED, delayed, null, Instant.EPOCH, null)));
+            TaskData settled = task(fixture.first.store.getRun(run.getId()));
+            assertTrue(List.of("READY", "DEAD").contains(settled.getStatus()));
+            assertEquals(0, fixture.delayedCount());
+            assertEquals(delayed.getVersion() + 1, settled.getVersion());
+            assertNull(settled.getNextDispatchAt());
+            assertEquals(DelayReason.TEMPORARILY_OVERLOADED, settled.getDelayReason());
+            assertTrue(fixture.attempts().listByTask(settled.getId()).isEmpty());
+        }
+    }
+
+    @Test
+    void delayedRetryKeepsDueTimeBudgetAndHistoryAndTimeoutWinsAtTheDeadline() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            RunData run = fixture.run(null);
+            TaskData running = fixture.start(fixture.first, task(run), "worker");
+            assertTrue(fixture.first.store.applyTaskEvent(report(TaskEvent.Type.FAILED, running, null)
+                    .withScope(fixture.first.scope)).isApplied());
+            TaskData retry = task(fixture.first.store.getRun(run.getId()));
+            assertEquals("RETRY_WAIT", retry.getStatus());
+            var history = fixture.db.jdbc.queryForList("SELECT * FROM ast_task_attempts WHERE task_id=?", retry.getId());
+            fixture.delay(retry);
+            makeDue(fixture, retry);
+            TaskData delayed = task(fixture.first.store.getRun(run.getId()));
+
+            TaskTransitionResult released = fixture.first.store.applyTaskEvent(TaskEvent.local(TaskEvent.Type.DELAY_DUE,
+                    delayed, null, Instant.EPOCH, null).withScope(fixture.first.scope));
+            assertTrue(released.isApplied());
+            TaskData resumed = released.getTask();
+            assertEquals("RETRY_WAIT", resumed.getStatus());
+            assertEquals(retry.getNextRetryAt(), resumed.getNextRetryAt());
+            assertEquals(retry.getRetryCount(), resumed.getRetryCount());
+            assertEquals(retry.getExecutionId(), resumed.getExecutionId());
+
+            fixture.delay(resumed);
+            fixture.db.jdbc.update("UPDATE ast_tasks SET next_dispatch_at_ms=" + FailoverTestSchema.NOW + "-1,"
+                    + "timeout_at_ms=" + FailoverTestSchema.NOW + "-1 WHERE id=?", retry.getId());
+            TaskData expired = task(fixture.first.store.getRun(run.getId()));
+            assertEquals(1, race(fixture.first,
+                    TaskEvent.local(TaskEvent.Type.DELAY_DUE, expired, null, Instant.EPOCH, null),
+                    TaskEvent.local(TaskEvent.Type.EXPIRE_UNASSIGNED, expired, null, Instant.EPOCH, null)));
+            RunData finished = fixture.first.store.getRun(run.getId());
+            TaskData dead = task(finished);
+            assertEquals("FAILED", finished.getStatus());
+            assertEquals("DEAD", dead.getStatus());
+            assertEquals(DelayReason.TEMPORARILY_OVERLOADED, dead.getDelayReason());
+            assertEquals(0, fixture.delayedCount());
+            assertEquals(2L, dead.getDelayCount());
+            assertEquals(retry.getRetryCount(), dead.getRetryCount());
+            assertEquals(history, fixture.db.jdbc.queryForList("SELECT * FROM ast_task_attempts WHERE task_id=?", retry.getId()));
+        }
+    }
+
+    private static void makeDue(Fixture fixture, TaskData task) {
+        fixture.db.jdbc.update("UPDATE ast_tasks SET next_dispatch_at_ms=" + FailoverTestSchema.NOW
+                + "-1 WHERE id=?", task.getId());
+    }
+
+    private static long race(Owner owner, TaskEvent one, TaskEvent two) throws Exception {
+        var executor = Executors.newFixedThreadPool(2);
+        CyclicBarrier bothRead = new CyclicBarrier(2);
+        try {
+            var first = executor.submit(() -> {
+                bothRead.await(5, TimeUnit.SECONDS);
+                return owner.store.applyTaskEvent(one.withScope(owner.scope));
+            });
+            var second = executor.submit(() -> {
+                bothRead.await(5, TimeUnit.SECONDS);
+                return owner.store.applyTaskEvent(two.withScope(owner.scope));
+            });
+            return List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS)).stream()
+                    .filter(TaskTransitionResult::isApplied).count();
+        } finally {
+            executor.shutdownNow();
         }
     }
 
@@ -201,19 +520,26 @@ class BrokerExecutionRecoveryStoreIT {
                     return candidate != null && scope.sameGrant(candidate);
                 }
             };
-            store = new JdbcTaskStore(fixture.db.source, session, authorization, Duration.ofMinutes(2));
+            store = new JdbcTaskStore(fixture.db.source, session, authorization, Duration.ofMinutes(2), true,
+                    fixture.maxDelayCount);
         }
     }
 
     private static final class Fixture implements AutoCloseable {
-        private final FailoverTestSchema db = new FailoverTestSchema("19");
+        private final FailoverTestSchema db = new FailoverTestSchema("22");
         private final JdbcBucketStore buckets = new JdbcBucketStore(db.source);
         private final JdbcBucketOwnershipRepository ownership = new JdbcBucketOwnershipRepository(db.source, Duration.ofMinutes(2));
         private final List<BrokerSession> sessions = new ArrayList<>();
         private final Owner first;
         private final String triggerId;
+        private final int maxDelayCount;
 
         private Fixture() {
+            this(TaskStateMachine.DEFAULT_MAX_DELAY_COUNT);
+        }
+
+        private Fixture(int maxDelayCount) {
+            this.maxDelayCount = maxDelayCount;
             buckets.initialize(64, List.of("p4m4-a"));
             BrokerSession session = open("p4m4-a");
             JdbcTaskStore definitions = new JdbcTaskStore(db.source, session, new BucketAuthorization() {
@@ -260,13 +586,30 @@ class BrokerExecutionRecoveryStoreIT {
         }
 
         private TaskData start(Owner owner, TaskData task, String worker) {
-            TaskTransitionResult assigned = owner.store.applyTaskEvent(TaskEvent.local(TaskEvent.Type.PREPARE_DISPATCH,
-                    task, worker, Instant.now(), null).withScope(owner.scope));
-            assertTrue(assigned.isApplied());
-            TaskTransitionResult started = owner.store.applyTaskEvent(report(TaskEvent.Type.STARTED, assigned.getTask(), null)
+            TaskData assigned = allocate(owner, task, worker);
+            TaskTransitionResult started = owner.store.applyTaskEvent(report(TaskEvent.Type.STARTED, assigned, null)
                     .withScope(owner.scope));
             assertTrue(started.isApplied());
             return started.getTask();
+        }
+
+        private TaskData allocate(Owner owner, TaskData task, String worker) {
+            TaskTransitionResult assigned = owner.store.applyTaskEvent(TaskEvent.local(TaskEvent.Type.PREPARE_DISPATCH,
+                    task, worker, Instant.now(), null).withScope(owner.scope));
+            assertTrue(assigned.isApplied());
+            return assigned.getTask();
+        }
+
+        private TaskData delay(TaskData task) {
+            TaskTransitionResult deferred = first.store.applyTaskEvent(TaskEvent.capacityDelay(task,
+                    DelayReason.TEMPORARILY_OVERLOADED, Duration.ofSeconds(30)).withScope(first.scope));
+            assertTrue(deferred.isApplied(), deferred.getMessage());
+            return deferred.getTask();
+        }
+
+        private long delayedCount() {
+            return db.jdbc.queryForObject("SELECT delayed_task_count FROM ast_buckets WHERE id=?", Long.class,
+                    first.scope.getBucketId());
         }
 
         private TaskAttemptRepository attempts() {

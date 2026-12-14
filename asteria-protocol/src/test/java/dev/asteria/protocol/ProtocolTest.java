@@ -23,6 +23,27 @@ class ProtocolTest {
 
     private static final Instant NOW = Instant.parse("2026-10-08T12:00:00Z");
 
+    @Test
+    void heartbeatRoundTripsOptionalMetricsWithoutLosingLegacyCapacity() {
+        String legacy = Json.write(new Heartbeat("w", 1, 2, 3, NOW));
+        assertFalse(Json.read(legacy, com.fasterxml.jackson.databind.JsonNode.class).has("metrics"));
+        var message = (com.fasterxml.jackson.databind.node.ObjectNode) Json.read(legacy,
+                com.fasterxml.jackson.databind.JsonNode.class);
+        var metrics = message.putObject("metrics")
+                .put("sequence", 3).put("sampleCount", 7).put("failureCount", 2).put("ewmaLatencyMillis", 25.25);
+        Heartbeat parsed = Json.read(Json.write(message), Heartbeat.class);
+        assertEquals(1, parsed.getActiveCount());
+        assertEquals(2, parsed.getQueuedCount());
+        assertEquals(3, parsed.getAvailableQueueSlots());
+        assertEquals(metrics, Json.tree(parsed).path("metrics"));
+
+        // The optional extension can be rejected separately from a valid base heartbeat.
+        message.put("metrics", "malformed metrics");
+        Heartbeat malformed = Json.read(Json.write(message), Heartbeat.class);
+        assertEquals(1, malformed.getActiveCount());
+        assertEquals("malformed metrics", Json.tree(malformed).path("metrics").textValue());
+    }
+
     static Stream<ProtocolMessage> messages() {
         return Stream.of(
                 new ProtocolMessage(3, MessageType.REGISTER, 1,
@@ -155,6 +176,28 @@ class ProtocolTest {
         assertThrows(IllegalArgumentException.class, () -> Json.read(
                 "{\"jobId\":\"j\",\"taskId\":\"t\",\"workerId\":\"w\",\"reportedAt\":null}",
                 TaskStopped.class));
+    }
+
+    @Test
+    void dispatchCapacityRejectionIsAdditiveAndCannotAccompanyAcceptance() {
+        String executionId = "550e8400-e29b-41d4-a716-446655440000";
+        DispatchAck legacy = new DispatchAck("task", executionId, 1, "2", false, "legacy refusal");
+        assertNull(Json.read(Json.write(legacy), DispatchAck.class).getRejectionCode());
+        assertFalse(Json.tree(legacy).has("rejectionCode"));
+
+        DispatchAck reply = new DispatchAck("task", executionId, 1, "2", false, "queue is full",
+                DispatchAck.RejectionCode.QUEUE_FULL_BEFORE_START);
+        var wire = (com.fasterxml.jackson.databind.node.ObjectNode) Json.tree(reply);
+        DispatchAck decoded = Json.read(Json.write(wire), DispatchAck.class);
+        assertFalse(decoded.isAccepted());
+        assertEquals(DispatchAck.RejectionCode.QUEUE_FULL_BEFORE_START, decoded.getRejectionCode());
+        wire.put("accepted", true);
+        assertThrows(IllegalArgumentException.class, () -> Json.read(Json.write(wire), DispatchAck.class));
+        wire.put("accepted", false);
+        wire.put("rejectionCode", "UNKNOWN_CODE");
+        assertThrows(IllegalArgumentException.class, () -> Json.read(Json.write(wire), DispatchAck.class));
+        wire.put("rejectionCode", 0);
+        assertThrows(IllegalArgumentException.class, () -> Json.read(Json.write(wire), DispatchAck.class));
     }
 
     @Test

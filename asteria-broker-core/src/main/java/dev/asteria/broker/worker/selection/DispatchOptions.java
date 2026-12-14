@@ -16,6 +16,7 @@ public final class DispatchOptions {
     public static final String ROUND_ROBIN = "ROUND_ROBIN";
     public static final String CONSISTENT_HASH = "CONSISTENT_HASH";
     public static final String APPOINT = "APPOINT";
+    public static final String ADAPTIVE = "ADAPTIVE";
 
     private final String loadBalanceType;
     private final String hashKey;
@@ -46,7 +47,8 @@ public final class DispatchOptions {
         if (!RANDOM.equals(loadBalanceType)
                 && !ROUND_ROBIN.equals(loadBalanceType)
                 && !CONSISTENT_HASH.equals(loadBalanceType)
-                && !APPOINT.equals(loadBalanceType)) {
+                && !APPOINT.equals(loadBalanceType)
+                && !ADAPTIVE.equals(loadBalanceType)) {
             throw new IllegalArgumentException("Unknown load balance type: " + loadBalanceType);
         }
         if (CONSISTENT_HASH.equals(loadBalanceType) && isBlank(hashKey)) {

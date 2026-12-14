@@ -106,6 +106,14 @@ public final class AttemptStateMachine {
                 result = null;
                 code = "DISPATCH_REJECTED";
                 break;
+            case WORKER_CAPACITY_REJECTED:
+                if (previous != AttemptStatus.DISPATCHING || started != null || cancel != null) {
+                    return rejected(current, "Capacity rejection requires a dispatch without start or acceptance evidence");
+                }
+                next = AttemptStatus.FAILED;
+                result = null;
+                code = "REJECTED_BEFORE_START";
+                break;
             case DISPATCH_NOT_SENT:
                 if (previous != AttemptStatus.DISPATCHING) {
                     return rejected(current, "Unsent proof only applies before any send or acceptance");

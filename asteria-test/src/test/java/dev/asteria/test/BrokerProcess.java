@@ -73,6 +73,11 @@ public final class BrokerProcess {
 
     private Object execute(JsonNode request) throws Exception {
         String command = request.path("command").asText();
+        if ("jvm-sample".equals(command)) {
+            var sample = JvmTestTelemetry.sample();
+            sample.put("pendingDispatches", tasks.pendingDispatches());
+            return sample;
+        }
         if ("activity".equals(command)) {
             var connection = workers.boundConnection(request.path("workerId").asText());
             return Map.of("idle", tasks.activity().isIdle(request.path("bucketId").asInt()),

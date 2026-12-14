@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -104,6 +105,7 @@ class WorkerRuntimeTest {
     }
 
     private static RpcServer broker(int port, AtomicInteger registrations, AtomicInteger heartbeats) {
+        AtomicLong lastSequence = new AtomicLong();
         return new RpcServer(new InetSocketAddress("127.0.0.1", port), (connection, request) -> {
             if (request.getType() == MessageType.REGISTER) {
                 Register registration = (Register) request.getPayload();
@@ -117,6 +119,11 @@ class WorkerRuntimeTest {
             Heartbeat heartbeat = (Heartbeat) request.getPayload();
             assertEquals(0, heartbeat.getActiveCount());
             assertEquals(3, heartbeat.getAvailableQueueSlots());
+            var snapshot = heartbeat.getMetrics();
+            assertNotNull(snapshot);
+            long sequence = snapshot.path("sequence").asLong();
+            assertEquals(lastSequence.getAndSet(sequence) + 1, sequence);
+            assertEquals(0, snapshot.path("sampleCount").asInt(-1));
             heartbeats.incrementAndGet();
             return CompletableFuture.completedFuture(new HeartbeatAck(true, null));
         });

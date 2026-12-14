@@ -32,7 +32,7 @@ sudo ln -sfn /opt/asteria/releases/<revision> /opt/asteria/current
 
 生产数据库需预先创建，Broker 的 `ASTERIA_MYSQL_URL` 指向该库，账号拥有当前 Flyway 迁移和运行所需权限。所有 Broker 连接同一个实际 MySQL 服务；命名锁要求保持连接语义，不使用读副本分流或破坏会话语义的代理。
 
-首次启动先运行一个 Broker 完成 Flyway V1～V19，确认迁移成功后再启动第二个 Broker。Migration 包含 Java 实现，不要用手工执行部分 SQL 代替 Flyway。两个 Broker 的 `initial-broker-ids` 和 `bucket-count` 必须与持久化初始化契约一致；增加节点不等于重写初始化集合。
+首次启动先运行一个 Broker 完成 Flyway V1～V22，确认迁移成功后再启动第二个 Broker。Migration 包含 Java 实现，不要用手工执行部分 SQL 代替 Flyway。两个 Broker 的 `initial-broker-ids`、`bucket-count` 和 `asteria.scheduler.admission.max-delayed-tasks` 必须与持久化初始化契约一致。V21 要求停止旧 Broker 后执行并回填现有延期占用，首次配置应覆盖每桶已有积压。V22 同样在停止旧 Broker 后执行，保留既有运行数据。各 Broker 使用相同的 `asteria.scheduler.admission.max-delay-count`。Broker 和 Worker 均升级后才启用完整队满反馈语义。
 
 从旧环境迁移时先停止旧环境写入，备份完整数据库及 Flyway 历史，使用 MySQL 逻辑导出/导入或受支持的数据库备份恢复流程。不要把 Windows datadir 直接复制到 Linux。保留 owner、Epoch、Attempt、租约与校验和事实，不能手改 owner 来猜测恢复结果；无法安全转换的状态应中止并调查。
 

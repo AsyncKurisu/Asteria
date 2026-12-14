@@ -1,14 +1,18 @@
 package dev.asteria.worker;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import dev.asteria.common.json.Json;
 import dev.asteria.protocol.MessageType;
 import dev.asteria.protocol.ProtocolMessage;
 import dev.asteria.protocol.payload.*;
+import dev.asteria.remote.RpcClient;
 import dev.asteria.remote.RpcServer;
 import org.junit.jupiter.api.Test;
 
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -16,11 +20,229 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class TaskRunnerTest {
+    @Test
+    void runningPoolRejectsFullQueueWithTypedProofAndDoesNotTrackRefusedAttempt() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        try (Harness harness = new Harness(task -> calls.incrementAndGet())) {
+            assertTrue(harness.dispatch("first").isAccepted());
+            ProtocolMessage started = harness.reports.poll(3, TimeUnit.SECONDS);
+            assertNotNull(started);
+            assertEquals(MessageType.TASK_STARTED, started.getType());
+            assertTrue(harness.dispatch("queued").isAccepted());
+
+            DispatchAck refusal = harness.dispatch("overflow", 2);
+            assertFalse(refusal.isAccepted());
+            assertEquals("overflow", refusal.getTaskId());
+            assertEquals(Harness.executionId("overflow"), refusal.getExecutionId());
+            assertEquals(2, refusal.getAttemptNo());
+            assertEquals("1", refusal.getFencingToken());
+            assertEquals(DispatchAck.RejectionCode.QUEUE_FULL_BEFORE_START, refusal.getRejectionCode());
+            assertEquals(1, harness.context.capacityRejectionCount());
+            assertEquals(1, harness.context.capacity().getActiveCount());
+            assertEquals(1, harness.context.capacity().getQueuedCount());
+            assertEquals(0, calls.get());
+            assertEquals(CancelStatus.NOT_FOUND, harness.cancel("overflow").getStatus());
+            assertTrue(harness.reports.isEmpty());
+        }
+    }
+
+    @Test
+    void closedPoolRejectsWithoutQueueFullProof() throws Exception {
+        try (Harness harness = new Harness(task -> fail("closed pool must never execute"))) {
+            harness.context.close();
+            DispatchAck refusal = harness.dispatch("closed");
+            assertFalse(refusal.isAccepted());
+            assertNull(refusal.getRejectionCode());
+            assertEquals(0, harness.context.capacityRejectionCount());
+        }
+    }
+
+    @Test
+    void duplicateDispatchCannotConfirmAdmissionWhileFirstSubmissionWillBeRefused() throws Exception {
+        CountDownLatch submissionEntered = new CountDownLatch(1);
+        CountDownLatch releaseSubmission = new CountDownLatch(1);
+        AtomicInteger submissions = new AtomicInteger();
+        AtomicReference<Thread> duplicateThread = new AtomicReference<>();
+        try (Harness harness = new Harness(task -> fail("rejected task must never execute"));
+             TaskRunner runner = new TaskRunner(harness.context, "worker", Duration.ofSeconds(2),
+                     3, Duration.ofMillis(10))) {
+            var poolField = WorkerContext.class.getDeclaredField("pool");
+            poolField.setAccessible(true);
+            var original = (java.util.concurrent.ThreadPoolExecutor) poolField.get(harness.context);
+            var rejecting = new java.util.concurrent.ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(1)) {
+                @Override
+                public void execute(Runnable work) {
+                    if (submissions.incrementAndGet() == 1) {
+                        submissionEntered.countDown();
+                        try {
+                            assertTrue(releaseSubmission.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException failure) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(failure);
+                        }
+                    }
+                    throw new java.util.concurrent.RejectedExecutionException("test refusal");
+                }
+            };
+            poolField.set(harness.context, rejecting);
+            original.shutdownNow();
+            var connection = harness.broker.connections().snapshot().get(0);
+            DispatchTask task = new DispatchTask("job", "duplicate", Harness.executionId("duplicate"), 1,
+                    "executor", null, 1000, null, "1", 30000L, Instant.now().plusSeconds(30));
+            var first = CompletableFuture.supplyAsync(() -> runner.dispatch(connection, task));
+            try {
+                assertTrue(submissionEntered.await(3, TimeUnit.SECONDS));
+                var duplicate = CompletableFuture.supplyAsync(() -> {
+                    duplicateThread.set(Thread.currentThread());
+                    return runner.dispatch(connection, task);
+                });
+                await(() -> duplicate.isDone() || duplicateThread.get() != null
+                        && duplicateThread.get().getState() == Thread.State.BLOCKED);
+                releaseSubmission.countDown();
+                assertFalse(first.get(3, TimeUnit.SECONDS).isAccepted());
+                assertFalse(duplicate.get(3, TimeUnit.SECONDS).isAccepted());
+                assertEquals(2, submissions.get());
+                assertTrue(harness.reports.isEmpty());
+            } finally {
+                releaseSubmission.countDown();
+            }
+        }
+    }
+
+    @Test
+    void latencySampleMeasuresOnlyTheHandlerUsingSeparateQueueAndRpcGates() throws Exception {
+        AtomicLong now = new AtomicLong();
+        WorkerExecutionMetrics metrics = new WorkerExecutionMetrics(now::get);
+        CountDownLatch poolEntered = new CountDownLatch(1);
+        CountDownLatch releasePool = new CountDownLatch(1);
+        CountDownLatch handlerEntered = new CountDownLatch(1);
+        CountDownLatch releaseHandler = new CountDownLatch(1);
+        var started = new CompletableFuture<AttemptPayload>();
+        var completion = new CompletableFuture<AttemptPayload>();
+        var startPermission = new CompletableFuture<Void>();
+        var completePermission = new CompletableFuture<Void>();
+        try (WorkerContext context = new WorkerContext(new ExecutorRegistry(Map.of("executor", task -> {
+                 handlerEntered.countDown();
+                 assertTrue(releaseHandler.await(5, TimeUnit.SECONDS));
+             })), 1, 1);
+             TaskRunner runner = new TaskRunner(context, "worker", Duration.ofSeconds(5), 3,
+                     Duration.ofMillis(10), 1.0 / 3, metrics);
+             RpcServer broker = new RpcServer(new InetSocketAddress("127.0.0.1", 0), (connection, request) -> {
+                 AttemptPayload payload = (AttemptPayload) request.getPayload();
+                 if (request.getType() == MessageType.TASK_STARTED) {
+                     started.complete(payload);
+                     return startPermission.thenApply(ignored ->
+                             Harness.acknowledgement(request, ReportDisposition.APPLIED, null));
+                 }
+                 completion.complete(payload);
+                 return completePermission.thenApply(ignored ->
+                         Harness.acknowledgement(request, ReportDisposition.APPLIED, null));
+             })) {
+            broker.start();
+            try (RpcClient worker = new RpcClient(broker.address(), (connection, request) ->
+                    CompletableFuture.failedFuture(new IllegalStateException("Unexpected message")), Duration.ofMillis(25))) {
+                worker.start();
+                await(() -> worker.connection().isPresent());
+                context.execute(() -> {
+                    poolEntered.countDown();
+                    try {
+                        releasePool.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                assertTrue(poolEntered.await(5, TimeUnit.SECONDS));
+                String taskId = "measured";
+                assertTrue(runner.dispatch(worker.connection().orElseThrow(), new DispatchTask(
+                        "job", taskId, Harness.executionId(taskId), 1, "executor", null, 10000, null,
+                        "1", 30000L, Instant.now().plusSeconds(30))).isAccepted());
+                assertEquals(1, context.capacity().getQueuedCount());
+                now.set(Duration.ofMillis(200).toNanos());
+                releasePool.countDown();
+                assertEquals(taskId, started.get(5, TimeUnit.SECONDS).getTaskId());
+                assertEquals(0, metrics.snapshot(1).path("sampleCount").intValue());
+                now.set(Duration.ofMillis(600).toNanos());
+                startPermission.complete(null);
+                assertTrue(handlerEntered.await(5, TimeUnit.SECONDS));
+                assertEquals(0, metrics.snapshot(2).path("sampleCount").intValue());
+                now.set(Duration.ofMillis(613).toNanos());
+                releaseHandler.countDown();
+                assertInstanceOf(TaskSuccess.class, completion.get(5, TimeUnit.SECONDS));
+                now.set(Duration.ofMillis(1000).toNanos());
+                var measured = metrics.snapshot(3);
+                assertEquals(1, measured.path("sampleCount").intValue());
+                assertEquals(13.0, measured.path("ewmaLatencyMillis").doubleValue());
+                completePermission.complete(null);
+            } finally {
+                releasePool.countDown();
+                releaseHandler.countDown();
+                startPermission.complete(null);
+                completePermission.complete(null);
+            }
+        }
+    }
+
+    @Test
+    void heartbeatSamplesOnlyCompletedBusinessAndCountsOneOutcomeDespiteReportRetries() throws Exception {
+        CountDownLatch enter = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (Harness harness = new Harness(context -> {
+            if ("cancelled".equals(context.getTaskId())) {
+                enter.countDown();
+                release.await();
+            } else if ("failed".equals(context.getTaskId())) {
+                throw new IllegalStateException("business failure");
+            } else if ("oversized".equals(context.getTaskId())) {
+                context.setResult(JsonNodeFactory.instance.textNode("x".repeat(1024 * 1024)));
+            }
+        }, 2)) {
+            await(() -> harness.metrics().path("sampleCount").asInt(-1) == 0);
+            harness.startAck.complete(new ReportAck("t", Harness.executionId("t"), 1, "1",
+                    ReportDisposition.APPLIED, null));
+            assertTrue(harness.dispatch("cancelled").isAccepted());
+            assertNotNull(harness.reports.poll(3, TimeUnit.SECONDS));
+            assertTrue(enter.await(3, TimeUnit.SECONDS));
+            assertTrue(harness.dispatch("queued").isAccepted());
+            assertFalse(harness.dispatch("rejected").isAccepted());
+            assertEquals(0, harness.metrics().path("sampleCount").asInt(-1));
+            assertEquals(CancelStatus.ACCEPTED, harness.cancel("queued").getStatus());
+            assertEquals(CancelStatus.ACCEPTED, harness.cancel("cancelled").getStatus());
+            for (int i = 0; i < 2; i++) {
+                assertEquals(MessageType.TASK_STOPPED, harness.reports.poll(3, TimeUnit.SECONDS).getType());
+            }
+            assertEquals(0, harness.metrics().path("sampleCount").asInt(-1));
+
+            assertTrue(harness.dispatch("success").isAccepted());
+            assertEquals(MessageType.TASK_STARTED, harness.reports.poll(3, TimeUnit.SECONDS).getType());
+            for (int i = 0; i < 3; i++) {
+                assertEquals(MessageType.TASK_SUCCESS, harness.reports.poll(3, TimeUnit.SECONDS).getType());
+            }
+            await(() -> harness.metrics().path("sampleCount").asInt(-1) == 1);
+            assertEquals(0, harness.metrics().path("failureCount").asInt(-1));
+
+            for (String task : List.of("failed", "oversized")) {
+                assertTrue(harness.dispatch(task).isAccepted());
+                assertEquals(MessageType.TASK_STARTED, harness.reports.poll(3, TimeUnit.SECONDS).getType());
+                assertEquals(MessageType.TASK_FAILED, harness.reports.poll(3, TimeUnit.SECONDS).getType());
+            }
+            await(() -> harness.metrics().path("sampleCount").asInt(-1) == 3);
+            JsonNode snapshot = harness.metrics();
+            assertEquals(2, snapshot.path("failureCount").asInt(-1));
+            assertTrue(snapshot.path("sequence").asLong() > 0);
+            assertTrue(snapshot.path("ewmaLatencyMillis").isNumber());
+        } finally {
+            release.countDown();
+        }
+    }
+
     @Test
     void dispatchCarriesRunAssociationToBusinessOverNetty() throws Exception {
         try (Harness harness = new Harness(context -> {
@@ -598,6 +820,7 @@ class TaskRunnerTest {
 
     private static final class Harness implements AutoCloseable {
         private final LinkedBlockingQueue<ProtocolMessage> reports = new LinkedBlockingQueue<>();
+        private final AtomicReference<Heartbeat> heartbeat = new AtomicReference<>();
         private final CompletableFuture<ReportAck> startAck = new CompletableFuture<>();
         private boolean echoStartIdentity = true;
         private volatile boolean staleReportAck;
@@ -628,6 +851,7 @@ class TaskRunnerTest {
                     return registration;
                 }
                 if (request.getType() == MessageType.HEARTBEAT) {
+                    heartbeat.set((Heartbeat) request.getPayload());
                     return CompletableFuture.completedFuture(new HeartbeatAck(true, null));
                 }
                 reports.add(request);
@@ -658,6 +882,10 @@ class TaskRunnerTest {
                     3, Duration.ofMillis(10));
             worker.start();
             await(() -> broker.connections().size() == 1);
+        }
+
+        private JsonNode metrics() {
+            return Json.tree(heartbeat.get()).path("metrics");
         }
 
         private static String executionId(String taskId) {

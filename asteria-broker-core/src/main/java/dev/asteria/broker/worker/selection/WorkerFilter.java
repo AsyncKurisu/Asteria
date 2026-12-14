@@ -27,6 +27,12 @@ public final class WorkerFilter {
     public static List<RegisteredWorker> broadcastCandidates(List<RegisteredWorker> workers,
                                                               ExecutorConfiguration configuration,
                                                               Map<String, Boolean> enabled) {
+        return businessCandidates(workers, configuration, enabled);
+    }
+
+    static List<RegisteredWorker> businessCandidates(List<RegisteredWorker> workers,
+                                                     ExecutorConfiguration configuration,
+                                                     Map<String, Boolean> enabled) {
         return candidates(workers, configuration, enabled, false);
     }
 
@@ -50,10 +56,14 @@ public final class WorkerFilter {
                 .filter(worker -> enabled.getOrDefault(worker.getRegistration().getWorkerId(), false))
                 .filter(worker -> worker.getRegistration().getExecutorNames().contains(executorName))
                 .filter(worker -> tagPredicate.test(worker.getRegistration().getTags()))
-                .filter(worker -> !checkCapacity
-                        || worker.getActiveCount() < worker.getRegistration().getMaxConcurrency()
-                        || worker.getQueuedCount() < worker.getRegistration().getQueueCapacity())
+                .filter(worker -> !checkCapacity || hasCapacity(worker))
                 .sorted(Comparator.comparing(worker -> worker.getRegistration().getWorkerId()))
                 .toList();
+    }
+
+    static boolean hasCapacity(RegisteredWorker worker) {
+        int concurrency = worker.getRegistration().getMaxConcurrency();
+        return concurrency > 0 && (worker.getActiveCount() < concurrency
+                || worker.getQueuedCount() < worker.getRegistration().getQueueCapacity());
     }
 }

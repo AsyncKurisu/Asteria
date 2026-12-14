@@ -1,5 +1,6 @@
 package dev.asteria.storage;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
@@ -10,7 +11,8 @@ public final class TaskEvent {
         MANUAL_RETRY, PREPARE_DISPATCH, PREPARE_RETRY, DISPATCH_ACK, STARTED, SUCCESS, FAILED, DISPATCH_REJECTED,
         DISPATCH_NOT_SENT,
         ROUTING_FAILED, REQUEST_TIMEOUT, STOPPED, DISPATCH_UNKNOWN, CONNECTION_UNKNOWN,
-        STOP_UNKNOWN, RESTART_UNKNOWN, EXPIRE_UNASSIGNED, LEASE_EXPIRED
+        STOP_UNKNOWN, RESTART_UNKNOWN, EXPIRE_UNASSIGNED, LEASE_EXPIRED,
+        CAPACITY_DELAY, WORKER_CAPACITY_REJECTED, DELAY_DUE, CANCEL_DELAYED
     }
 
     private final Type type;
@@ -32,6 +34,8 @@ public final class TaskEvent {
     private final TaskAttempt leaseSnapshot;
     private final Long fencingToken;
     private final BucketWriteScope scope;
+    private final DelayReason delayReason;
+    private final long delayMillis;
 
     private TaskEvent(Type type, String taskId, String jobId, String executionId, int attemptNo,
                       Long expectedVersion, String workerId, Instant now, String result, String error,
@@ -49,6 +53,8 @@ public final class TaskEvent {
         this.leaseSnapshot = null;
         this.fencingToken = null;
         this.scope = null;
+        this.delayReason = null;
+        this.delayMillis = 0;
         this.type = Objects.requireNonNull(type);
         this.taskId = Objects.requireNonNull(taskId);
         this.jobId = Objects.requireNonNull(jobId);
@@ -71,6 +77,11 @@ public final class TaskEvent {
     }
 
     private TaskEvent(TaskEvent original, Instant now, TaskAttempt leaseSnapshot, Long fencingToken) {
+        this(original, now, leaseSnapshot, fencingToken, original.scope, original.delayReason, original.delayMillis);
+    }
+
+    private TaskEvent(TaskEvent original, Instant now, TaskAttempt leaseSnapshot, Long fencingToken,
+                      BucketWriteScope scope, DelayReason delayReason, long delayMillis) {
         this.type = original.type;
         this.taskId = original.taskId;
         this.jobId = original.jobId;
@@ -89,29 +100,14 @@ public final class TaskEvent {
         this.operator = original.operator;
         this.leaseSnapshot = leaseSnapshot;
         this.fencingToken = fencingToken;
-        this.scope = original.scope;
+        this.scope = scope;
+        this.delayReason = delayReason;
+        this.delayMillis = delayMillis;
     }
 
     private TaskEvent(TaskEvent original, BucketWriteScope scope) {
-        this.type = original.type;
-        this.taskId = original.taskId;
-        this.jobId = original.jobId;
-        this.executionId = original.executionId;
-        this.attemptNo = original.attemptNo;
-        this.expectedVersion = original.expectedVersion;
-        this.workerId = original.workerId;
-        this.now = original.now;
-        this.result = original.result;
-        this.error = original.error;
-        this.stack = original.stack;
-        this.executionStopped = original.executionStopped;
-        this.stopReason = original.stopReason;
-        this.preparedAttemptId = original.preparedAttemptId;
-        this.manualReason = original.manualReason;
-        this.operator = original.operator;
-        this.leaseSnapshot = original.leaseSnapshot;
-        this.fencingToken = original.fencingToken;
-        this.scope = Objects.requireNonNull(scope, "Bucket scope required");
+        this(original, original.now, original.leaseSnapshot, original.fencingToken,
+                Objects.requireNonNull(scope, "Bucket scope required"), original.delayReason, original.delayMillis);
     }
 
     /** Captures the authorization that admitted this event. */
@@ -124,6 +120,39 @@ public final class TaskEvent {
 
     public BucketWriteScope getScope() {
         return scope;
+    }
+
+    /** Carries one sampled capacity delay. The store sets its effective time under the Bucket and Task locks. */
+    public static TaskEvent capacityDelay(TaskData snapshot, DelayReason reason, Duration wait) {
+        return withDelay(local(Type.CAPACITY_DELAY, snapshot, null, Instant.EPOCH, null), reason, wait);
+    }
+
+    /** Captures the current dispatch that received an authenticated Worker queue rejection. */
+    public static TaskEvent workerCapacityRejected(TaskData snapshot, Duration delay) {
+        return withDelay(local(Type.WORKER_CAPACITY_REJECTED, snapshot, snapshot.getWorkerId(), Instant.EPOCH,
+                "Worker execution queue is full"), DelayReason.WORKER_QUEUE_FULL, delay);
+    }
+
+    private static TaskEvent withDelay(TaskEvent captured, DelayReason reason, Duration wait) {
+        Objects.requireNonNull(reason, "Delay reason required");
+        long millis;
+        try {
+            millis = Objects.requireNonNull(wait, "Dispatch delay required").toMillis();
+        } catch (ArithmeticException overflow) {
+            throw new IllegalArgumentException("Dispatch delay exceeds millisecond range", overflow);
+        }
+        if (millis < 1) {
+            throw new IllegalArgumentException("Dispatch delay must be at least one millisecond");
+        }
+        return new TaskEvent(captured, captured.now, null, captured.fencingToken, captured.scope, reason, millis);
+    }
+
+    DelayReason getDelayReason() {
+        return delayReason;
+    }
+
+    long getDelayMillis() {
+        return delayMillis;
     }
 
     /** Captures the precise grant observed by the recovery scan; never accepted as a Worker report. */

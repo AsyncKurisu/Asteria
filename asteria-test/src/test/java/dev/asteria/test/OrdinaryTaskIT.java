@@ -39,15 +39,17 @@ class OrdinaryTaskIT {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(2), Duration.ofSeconds(1), true,
                 Duration.ofSeconds(1), Duration.ofSeconds(3))) {
             String trigger = fixture.trigger("{}");
-            try (WorkerRuntime worker = fixture.worker(context -> {
+            try (FrameFaultProxy proxy = new FrameFaultProxy(fixture.server.address().getPort());
+                 WorkerRuntime worker = fixture.worker(context -> {
                 entered.countDown();
                 if (!release.await(10, TimeUnit.SECONDS)) {
                     throw new IllegalStateException("Heartbeat separation test gate exceeded");
                 }
                 context.setResult(parse("{\"ok\":true}"));
-            }, Duration.ofSeconds(5))) {
+            }, new InetSocketAddress("127.0.0.1", proxy.getPort()))) {
                 worker.start();
-                await(() -> worker.registeredBrokerCount() == 1);
+                await(fixture::hasFreshCapacity);
+                proxy.setDropPredicate(frame -> frame.getType() == MessageType.HEARTBEAT);
                 RunData run = fixture.triggers.fire(trigger);
                 assertTrue(entered.await(3, TimeUnit.SECONDS));
                 String taskId = fixture.store.getRun(run.getId()).getJobs().get(0).getTasks().get(0).getId();
@@ -66,6 +68,7 @@ class OrdinaryTaskIT {
                 assertTrue(fixture.attempts.listByTask(unassigned.getId()).isEmpty());
                 release.countDown();
                 await(() -> "SUCCESS".equals(fixture.store.getRun(run.getId()).getStatus()));
+                proxy.setDropPredicate(frame -> false);
                 await(() -> fixture.registry.onlineWorkers().size() == 1);
                 assertEquals(1, worker.registeredBrokerCount());
                 RunData restored = fixture.triggers.fire(trigger);
@@ -83,16 +86,18 @@ class OrdinaryTaskIT {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(2), Duration.ofSeconds(1), true,
                 Duration.ofSeconds(1), Duration.ofSeconds(3))) {
             String trigger = fixture.triggerWithPolicy(2, 10, 1800);
-            try (WorkerRuntime worker = fixture.worker(context -> {
+            try (FrameFaultProxy proxy = new FrameFaultProxy(fixture.server.address().getPort());
+                 WorkerRuntime worker = fixture.worker(context -> {
                 entered.countDown();
                 try {
                     new CountDownLatch(1).await();
                 } finally {
                     exited.countDown();
                 }
-            }, Duration.ofSeconds(5))) {
+            }, new InetSocketAddress("127.0.0.1", proxy.getPort()))) {
                 worker.start();
-                await(() -> worker.registeredBrokerCount() == 1);
+                await(fixture::hasFreshCapacity);
+                proxy.setDropPredicate(frame -> frame.getType() == MessageType.HEARTBEAT);
                 RunData run = fixture.triggers.fire(trigger);
                 assertTrue(entered.await(3, TimeUnit.SECONDS));
                 await(() -> fixture.registry.onlineWorkers().isEmpty());
@@ -278,13 +283,18 @@ class OrdinaryTaskIT {
         CountDownLatch release = new CountDownLatch(1);
         CountDownLatch occupied = new CountDownLatch(1);
         try (Fixture fixture = new Fixture()) {
+            String trigger = fixture.trigger("{}");
             WorkerContext context = new WorkerContext(new ExecutorRegistry(Map.of("execute",
                     task -> calls.incrementAndGet())), 1, 2);
-            try (WorkerRuntime worker = new WorkerRuntime(fixture.workerId, fixture.app, "localhost", 0, Map.of(),
-                    context, List.of(fixture.server.address()), Duration.ofSeconds(2), Duration.ofMillis(50),
-                    Duration.ofSeconds(3))) {
+            try (FrameFaultProxy proxy = new FrameFaultProxy(fixture.server.address().getPort());
+                 WorkerRuntime worker = new WorkerRuntime(fixture.workerId, fixture.app, "localhost", 0, Map.of(),
+                         context, List.of(new InetSocketAddress("127.0.0.1", proxy.getPort())), Duration.ofMillis(100),
+                         Duration.ofMillis(50), Duration.ofSeconds(3))) {
+                proxy.setDropPredicate(frame -> frame.getType() == MessageType.HEARTBEAT
+                        && (frame.getPayload().path("activeCount").asInt() > 0
+                        || frame.getPayload().path("queuedCount").asInt() > 0));
                 worker.start();
-                await(() -> worker.registeredBrokerCount() == 1);
+                await(fixture::hasFreshCapacity);
                 context.execute(() -> {
                     occupied.countDown();
                     try {
@@ -298,15 +308,28 @@ class OrdinaryTaskIT {
                 context.execute(() -> {});
                 assertEquals(0, context.capacity().getAvailableQueueSlots());
                 assertEquals(2, fixture.registry.onlineWorkers().get(0).getAvailableQueueSlots());
-                RunData run = fixture.triggers.fire(fixture.trigger("{}"));
-                await(() -> fixture.store.getRun(run.getId()).getStatus().equals("FAILED"));
-                RunData saved = fixture.store.getRun(run.getId());
-                assertHierarchyStatus(saved, "FAILED");
-                TaskData rejected = saved.getJobs().get(0).getTasks().get(0);
+                RunData run = fixture.triggers.fire(trigger);
+                await(() -> fixture.store.getRun(run.getId()).getJobs().get(0).getTasks().get(0).getDelayCount() > 0);
+                TaskData delayed = fixture.store.getRun(run.getId()).getJobs().get(0).getTasks().get(0);
+                assertEquals(0, delayed.getRetryCount());
+                assertEquals(1, delayed.getCurrentAttemptNo());
+                TaskAttempt rejected = fixture.attempts.find(delayed.getId(), 1).orElseThrow();
+                assertEquals(AttemptStatus.FAILED, rejected.getStatus());
                 assertNull(rejected.getStartedTime());
+                assertEquals("REJECTED_BEFORE_START", rejected.getErrorCode());
                 assertTrue(rejected.getErrorMessage().contains("Worker execution queue"));
                 assertEquals(0, calls.get());
+                proxy.setDropPredicate(frame -> false);
                 release.countDown();
+                await(() -> fixture.store.getRun(run.getId()).getStatus().equals("SUCCESS"));
+                RunData saved = fixture.store.getRun(run.getId());
+                assertHierarchyStatus(saved, "SUCCESS");
+                TaskData completed = saved.getJobs().get(0).getTasks().get(0);
+                assertEquals(delayed.getExecutionId(), completed.getExecutionId());
+                assertEquals(2, completed.getCurrentAttemptNo());
+                assertEquals(0, completed.getRetryCount());
+                assertEquals(AttemptStatus.SUCCESS, fixture.attempts.find(completed.getId(), 2).orElseThrow().getStatus());
+                assertEquals(1, calls.get());
             }
         } finally {
             release.countDown();
@@ -484,7 +507,7 @@ class OrdinaryTaskIT {
                 }
             })) {
                 worker.start();
-                await(() -> worker.registeredBrokerCount() == 1);
+                await(fixture::hasFreshCapacity);
                 RunData run = fixture.triggers.fire(trigger);
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
                 assertTrue(interrupted.await(5, TimeUnit.SECONDS));
@@ -513,7 +536,7 @@ class OrdinaryTaskIT {
                 }
             })) {
                 worker.start();
-                await(() -> worker.registeredBrokerCount() == 1);
+                await(fixture::hasFreshCapacity);
                 RunData run = fixture.triggers.fire(trigger);
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
                 await(() -> fixture.store.getRun(run.getId()).getStatus().equals("UNKNOWN"));
@@ -781,13 +804,13 @@ class OrdinaryTaskIT {
         }
 
         private WorkerRuntime worker(TaskExecutor executor) {
-            return worker(executor, Duration.ofMillis(100));
+            return worker(executor, server.address());
         }
 
-        private WorkerRuntime worker(TaskExecutor executor, Duration heartbeatInterval) {
+        private WorkerRuntime worker(TaskExecutor executor, InetSocketAddress endpoint) {
             return new WorkerRuntime(workerId, app, "localhost", 0, Map.of(),
-                    new WorkerContext(new ExecutorRegistry(Map.of("execute", executor)), 1, 2), List.of(server.address()),
-                    heartbeatInterval, Duration.ofMillis(50), Duration.ofSeconds(3));
+                    new WorkerContext(new ExecutorRegistry(Map.of("execute", executor)), 1, 2), List.of(endpoint),
+                    Duration.ofMillis(100), Duration.ofMillis(50), Duration.ofSeconds(3));
         }
 
         private void register(RpcClient worker) throws Exception {
@@ -796,6 +819,16 @@ class OrdinaryTaskIT {
                     new Register(workerId, app, "localhost", 0, java.util.Set.of("execute"), Map.of(), 1, 2),
                     Duration.ofSeconds(3)).get(4, TimeUnit.SECONDS).getPayload();
             assertTrue(ack.isAccepted());
+            HeartbeatAck capacity = (HeartbeatAck) worker.connection().orElseThrow().request(MessageType.HEARTBEAT,
+                    new Heartbeat(workerId, 0, 0, 2, Instant.now()), Duration.ofSeconds(3))
+                    .get(4, TimeUnit.SECONDS).getPayload();
+            assertTrue(capacity.isAccepted());
+        }
+
+        private boolean hasFreshCapacity() {
+            long nowNanos = registry.metricsTimeNanos();
+            return registry.onlineWorkers().stream()
+                    .anyMatch(worker -> worker.hasFreshCapacity(nowNanos, Duration.ofSeconds(1).toNanos()));
         }
 
         @Override

@@ -1,6 +1,6 @@
 ﻿# Asteria
 
-Asteria 是基于 Java 17、MySQL 和 Netty 的分布式任务调度平台。当前代码覆盖 Phase 1～4：从两阶段调度、Workflow 与 Broadcast，到稳定执行身份、Attempt、执行租约，以及 Broker Bucket 所有权和故障接管。
+Asteria 是基于 Java 17、MySQL 和 Netty 的分布式任务调度平台。当前包含 Phase 1～4 的两阶段调度、Workflow、Broadcast、可靠执行和 Broker HA，以及 P5-M1 的自适应 Worker 选路。
 
 执行语义为 **At-Least-Once + 业务幂等支持**。租约和 Fencing 保护 Asteria 内部状态；外部业务副作用仍需业务幂等或外部 Fencing。
 
@@ -14,12 +14,16 @@ Schedule → Occurrence → Run → Job → Task → TaskAttempt
 
 - Manual、五段/六段 Cron、Fixed Rate、Fixed Delay；草稿与发布版本。
 - Worker 主动连接全部配置 Broker，通过双向 Netty 长连接注册、心跳、接收任务和回报结果。
-- Random、RoundRobin、ConsistentHash、Appoint；Broadcast 和普通节点 Workflow/DAG。
+- Random、RoundRobin、ConsistentHash、Appoint 和可选 Adaptive；Broadcast 和普通节点 Workflow/DAG。
 - Task 稳定 executionId、多次 Attempt、Retry Policy、退避/Jitter、DEAD 与人工重试。
 - Execution Lease、续租、LOST 恢复、旧 Attempt 回调拒绝。
 - Broker 身份会话、Bucket Lease/Epoch、Broker Fencing、自动 Failover 和正常自动 Rebalance。
 
-Phase 5 的 Adaptive、Admission Control、持久化 DELAYED 和双层背压，以及 Phase 6 的性能 Benchmark 尚未实现。静态 Worker 并发与队列上限不构成集群过载保护。
+Adaptive 根据心跳容量、业务执行耗时和近期错误率选择 Worker，可通过发布配置 `dispatch.loadBalanceType=ADAPTIVE` 启用。Broker 默认在创建 Attempt 前检查 Worker 容量，临时超载时持久化 `DELAYED`，重启或接管后继续等待原到期时间。延期不消耗业务重试预算。配置、阈值及冷启动规则见 [架构](docs/architecture.md#自适应-worker-路由)和[准入控制](docs/architecture.md#broker-准入控制)。
+
+持久化积压默认限于全局 4096 个同时处于 `DELAYED` 的 Task，额度按 Bucket 切分。启用准入时，已满 Bucket 的手动触发返回 HTTP 429 和 `Retry-After: 1`。已受理的 Task 需要延期且配额已满时可查询到 `DEAD` 和 `DELAYED_BACKLOG_FULL`。定时 Occurrence 仍关联唯一 Run。
+
+Worker 有界队列明确拒收时，启用准入的 Broker 保存已分配的 Attempt，再按容量预算延期。容量等待默认每 Task 最多 20 次，业务重试预算独立。ACK 丢失和超时继续由执行租约裁决。
 
 ## 构建
 

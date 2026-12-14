@@ -110,6 +110,11 @@ final class ClusterFixture implements AutoCloseable {
     final int bucketRenewBatchSize;
     final int brokerCount;
     final boolean failover;
+    private final boolean admissionEnabled;
+    private final int workerConcurrency;
+    private final Duration capacityDelay;
+    private final Integer maxDelayedTasks;
+    private final Integer maxDelayCount;
     final RebalanceSettings rebalance;
     final Map<String, int[]> reservedEndpoints = new java.util.LinkedHashMap<>();
     final Map<String, Map<String, FrameFaultProxy>> proxies = new HashMap<>();
@@ -219,6 +224,35 @@ final class ClusterFixture implements AutoCloseable {
                 brokerCount, failover, bucketRenewBatchSize, null);
     }
 
+    /** Preserves the original capacity-filter assertions in the historical execution regression suite. */
+    static ClusterFixture legacyExecutionRegression() throws Exception {
+        return new ClusterFixture(true, 3000, 3000, Duration.ofSeconds(3), 2, false, 64, null, null, false);
+    }
+
+    /** Leaves room for two gated Broadcast runs while exercising default Broker admission. */
+    static ClusterFixture boundedRunAdoption() throws Exception {
+        return new ClusterFixture(true, 3000, 300, Duration.ofSeconds(3), 3, true, 8, null, null, true, 2);
+    }
+
+    /** Leaves time to observe the persisted due time under the next Bucket owner. */
+    static ClusterFixture delayedRecovery(boolean failover) throws Exception {
+        return new ClusterFixture(true, 3000, 3000, Duration.ofSeconds(60), 2, failover, 8,
+                null, null, true, 1, Duration.ofSeconds(45), 64);
+    }
+
+    /** Gives a queue-full proof enough time to observe its persisted dispatch deadline. */
+    static ClusterFixture workerBackpressure(Duration executionLease, long requestTimeoutMillis,
+                                             Integer maxDelayCount) throws Exception {
+        return new ClusterFixture(true, 3000, requestTimeoutMillis, executionLease, 2, false, 64,
+                null, null, true, 1, Duration.ofSeconds(1), null, maxDelayCount);
+    }
+
+    /** Identical resources and scheduler settings for both sides of the capacity experiment. */
+    static ClusterFixture capacityGovernance(boolean admissionEnabled) throws Exception {
+        return new ClusterFixture(false, 3000, 3000, Duration.ofSeconds(30), 2, false, 64,
+                null, null, admissionEnabled, 2, null, 64);
+    }
+
     private ClusterFixture(boolean faults, long workerRequestTimeoutMillis, long brokerRequestTimeoutMillis,
                            Duration executionLease, int brokerCount, boolean failover,
                            int bucketRenewBatchSize, RebalanceSettings rebalance) throws Exception {
@@ -229,8 +263,48 @@ final class ClusterFixture implements AutoCloseable {
     private ClusterFixture(boolean faults, long workerRequestTimeoutMillis, long brokerRequestTimeoutMillis,
                            Duration executionLease, int brokerCount, boolean failover,
                            int bucketRenewBatchSize, RebalanceSettings rebalance, DatabaseOptions database) throws Exception {
+        this(faults, workerRequestTimeoutMillis, brokerRequestTimeoutMillis, executionLease,
+                brokerCount, failover, bucketRenewBatchSize, rebalance, database, true);
+    }
+
+    private ClusterFixture(boolean faults, long workerRequestTimeoutMillis, long brokerRequestTimeoutMillis,
+                           Duration executionLease, int brokerCount, boolean failover,
+                           int bucketRenewBatchSize, RebalanceSettings rebalance, DatabaseOptions database,
+                           boolean admissionEnabled) throws Exception {
+        this(faults, workerRequestTimeoutMillis, brokerRequestTimeoutMillis, executionLease, brokerCount, failover,
+                bucketRenewBatchSize, rebalance, database, admissionEnabled, 1);
+    }
+
+    private ClusterFixture(boolean faults, long workerRequestTimeoutMillis, long brokerRequestTimeoutMillis,
+                           Duration executionLease, int brokerCount, boolean failover,
+                           int bucketRenewBatchSize, RebalanceSettings rebalance, DatabaseOptions database,
+                           boolean admissionEnabled, int workerConcurrency) throws Exception {
+        this(faults, workerRequestTimeoutMillis, brokerRequestTimeoutMillis, executionLease, brokerCount, failover,
+                bucketRenewBatchSize, rebalance, database, admissionEnabled, workerConcurrency, null, null);
+    }
+
+    private ClusterFixture(boolean faults, long workerRequestTimeoutMillis, long brokerRequestTimeoutMillis,
+                           Duration executionLease, int brokerCount, boolean failover,
+                           int bucketRenewBatchSize, RebalanceSettings rebalance, DatabaseOptions database,
+                           boolean admissionEnabled, int workerConcurrency, Duration capacityDelay,
+                           Integer maxDelayedTasks) throws Exception {
+        this(faults, workerRequestTimeoutMillis, brokerRequestTimeoutMillis, executionLease, brokerCount, failover,
+                bucketRenewBatchSize, rebalance, database, admissionEnabled, workerConcurrency, capacityDelay,
+                maxDelayedTasks, null);
+    }
+
+    private ClusterFixture(boolean faults, long workerRequestTimeoutMillis, long brokerRequestTimeoutMillis,
+                           Duration executionLease, int brokerCount, boolean failover,
+                           int bucketRenewBatchSize, RebalanceSettings rebalance, DatabaseOptions database,
+                           boolean admissionEnabled, int workerConcurrency, Duration capacityDelay,
+                           Integer maxDelayedTasks, Integer maxDelayCount) throws Exception {
         this.faults = faults;
         this.captureDatabaseDiagnostics = database != null;
+        this.admissionEnabled = admissionEnabled;
+        this.workerConcurrency = workerConcurrency;
+        this.capacityDelay = capacityDelay;
+        this.maxDelayedTasks = maxDelayedTasks;
+        this.maxDelayCount = maxDelayCount;
         this.rebalance = rebalance;
         this.brokerCount = brokerCount;
         this.failover = failover;
@@ -297,14 +371,7 @@ final class ClusterFixture implements AutoCloseable {
                         endpoints.put(broker, new FrameFaultProxy(reservedEndpoints.get(broker)[1]));
                     }
                 }
-                List<String> workerArguments = new ArrayList<>(List.of(id,
-                        "brokers=" + brokerIds().stream().map(broker -> Integer.toString(workerPort(id, broker)))
-                                .collect(java.util.stream.Collectors.joining(",")), Integer.toString(control)));
-                if (faults) {
-                    workerArguments.add("100");
-                    workerArguments.add(Long.toString(workerRequestTimeoutMillis));
-                }
-                Child child = launch(id, 0, 0, control, "dev.asteria.test.WorkerProcess", workerArguments);
+                Child child = launch(id, 0, 0, control, "dev.asteria.test.WorkerProcess", workerArguments(id, control, 100));
                 workers.add(child);
             }
             registered();
@@ -409,6 +476,10 @@ final class ClusterFixture implements AutoCloseable {
     }
 
     Child launchBroker(String id, int web, int rpc) throws Exception {
+        return launchBroker(id, web, rpc, admissionEnabled);
+    }
+
+    private Child launchBroker(String id, int web, int rpc, boolean enableAdmission) throws Exception {
         List<String> arguments = new ArrayList<>(List.of(
                 "--server.port=" + web, "--asteria.broker.id=" + id, "--asteria.broker.rpc-port=" + rpc,
                 "--asteria.broker.initial-broker-ids=" + String.join(",", rebalance == null ? brokerIds() : List.of("A", "B")), "--asteria.broker.bucket-count=64",
@@ -438,6 +509,20 @@ final class ClusterFixture implements AutoCloseable {
         if (!failover) {
             // Historical Phase 1/M2 cases assert fixed ownership through a Broker outage.
             arguments.add("--asteria.broker.failover-enabled=false");
+        }
+        if (!enableAdmission) {
+            arguments.add("--asteria.scheduler.admission.enabled=false");
+        }
+        if (capacityDelay != null) {
+            String interval = capacityDelay.toMillis() + "ms";
+            arguments.add("--asteria.scheduler.admission.delay-min-interval=" + interval);
+            arguments.add("--asteria.scheduler.admission.delay-max-interval=" + interval);
+        }
+        if (maxDelayedTasks != null) {
+            arguments.add("--asteria.scheduler.admission.max-delayed-tasks=" + maxDelayedTasks);
+        }
+        if (maxDelayCount != null) {
+            arguments.add("--asteria.scheduler.admission.max-delay-count=" + maxDelayCount);
         }
         int control = port();
         arguments.add(0, Integer.toString(control));
@@ -752,6 +837,10 @@ final class ClusterFixture implements AutoCloseable {
         }
     }
 
+    JsonNode jvmSample(Child child) throws Exception {
+        return control(child, Map.of("command", "jvm-sample"));
+    }
+
     Child worker(String id) {
         return workers.stream().filter(worker -> worker.id.equals(id)).findFirst().orElseThrow();
     }
@@ -773,8 +862,11 @@ final class ClusterFixture implements AutoCloseable {
                 "brokers=" + brokerIds().stream().map(broker -> Integer.toString(workerPort(id, broker)))
                         .collect(java.util.stream.Collectors.joining(",")),
                 Integer.toString(control), Long.toString(heartbeatMillis)));
-        if (faults) {
+        if (faults || workerConcurrency != 1) {
             arguments.add(Long.toString(workerRequestTimeoutMillis));
+        }
+        if (workerConcurrency != 1) {
+            arguments.add(Integer.toString(workerConcurrency));
         }
         return arguments;
     }
@@ -809,8 +901,12 @@ final class ClusterFixture implements AutoCloseable {
     }
 
     Child restartBroker(Child previous) throws Exception {
+        return restartBroker(previous, admissionEnabled);
+    }
+
+    Child restartBroker(Child previous, boolean enableAdmission) throws Exception {
         assertFalse(previous.process.isAlive(), "Previous Broker must be stopped explicitly");
-        Child replacement = launchBroker(previous.id, previous.http, previous.rpc);
+        Child replacement = launchBroker(previous.id, previous.http, previous.rpc, enableAdmission);
         switch (previous.id) {
             case "A" -> a = replacement;
             case "B" -> b = replacement;
@@ -995,8 +1091,22 @@ final class ClusterFixture implements AutoCloseable {
     }
 
     void disable(String trigger) throws Exception {
-        json(broker(buckets.getBucket(buckets.bucketFor(trigger)).getOwnerBrokerId()),
-                "POST", "/triggers/" + trigger + "/disable", null);
+        int bucketId = buckets.bucketFor(trigger);
+        String path = "/triggers/" + trigger + "/disable";
+        await(() -> {
+            Child owner = broker(buckets.getBucket(bucketId).getOwnerBrokerId());
+            HttpResponse<String> response = request(owner, "POST", path, null);
+            if (response.statusCode() == 409) {
+                JsonNode conflict = Json.read(response.body(), JsonNode.class);
+                if (conflict.path("bucketId").asInt(-1) == bucketId) {
+                    // A handoff may have committed between the owner read and this HTTP call.
+                    return false;
+                }
+            }
+            assertEquals(200, response.statusCode(), path + ": " + response.body());
+            assertFalse(Json.read(response.body(), JsonNode.class).path("enabled").asBoolean(true));
+            return true;
+        }, "Current owner did not disable Trigger " + trigger);
     }
 
     List<RunData> scheduled(String trigger, int count) throws Exception {

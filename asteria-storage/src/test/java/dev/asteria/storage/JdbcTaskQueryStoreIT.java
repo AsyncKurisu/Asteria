@@ -88,6 +88,24 @@ class JdbcTaskQueryStoreIT {
         }
     }
 
+    @Test
+    void taskDetailExposesPersistedDelayWithoutAnAttempt() {
+        try (TestSchema schema = new TestSchema()) {
+            String id = schema.task(1, "one", 100, null, "READY");
+            schema.jdbc.update("UPDATE ast_runs SET status='READY' WHERE id='run-one'");
+            schema.jdbc.update("UPDATE ast_jobs SET status='READY' WHERE id='job-one'");
+            schema.jdbc.update("UPDATE ast_tasks SET status='DELAYED',next_dispatch_at_ms=200,dead_at_ms=NULL,"
+                    + "delay_reason='CAPACITY_SNAPSHOT_UNAVAILABLE',delay_count=1 WHERE id=?", id);
+            TaskData task = schema.queries.detail(id).getTask();
+            assertEquals("DELAYED", task.getStatus());
+            assertEquals(Instant.ofEpochMilli(200), task.getNextDispatchAt());
+            assertEquals(DelayReason.CAPACITY_SNAPSHOT_UNAVAILABLE, task.getDelayReason());
+            assertEquals(1, task.getDelayCount());
+            assertEquals(0, task.getCurrentAttemptNo());
+            assertTrue(schema.queries.attempts(id, 0, 50).getItems().isEmpty());
+        }
+    }
+
     private static final class TestSchema implements AutoCloseable {
         private final String name = "p2m5_query_" + UUID.randomUUID().toString().replace("-", "");
         private final JdbcTemplate admin;

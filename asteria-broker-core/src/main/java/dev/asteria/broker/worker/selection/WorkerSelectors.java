@@ -16,12 +16,15 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.IntUnaryOperator;
+import java.util.function.LongSupplier;
 
 /** Stateful broker-local implementations of the supported Worker dispatch strategies. */
 public final class WorkerSelectors {
     private static final int DIGEST_REPLICAS = 16;
 
     private final IntUnaryOperator randomIndex;
+    private final AdaptiveWorkerSelector adaptive;
+    private final LongSupplier monotonicTime;
     private final ConcurrentMap<ScopeKey, RoundRobinState> roundRobinStates = new ConcurrentHashMap<>();
     private final ConcurrentMap<ScopeKey, HashRing> hashRings = new ConcurrentHashMap<>();
 
@@ -31,7 +34,17 @@ public final class WorkerSelectors {
     }
 
     WorkerSelectors(IntUnaryOperator randomIndex) {
+        this(randomIndex, AdaptiveSettings.defaults(), System::nanoTime);
+    }
+
+    WorkerSelectors(AdaptiveSettings settings, LongSupplier monotonicTime) {
+        this(bound -> ThreadLocalRandom.current().nextInt(bound), settings, monotonicTime);
+    }
+
+    WorkerSelectors(IntUnaryOperator randomIndex, AdaptiveSettings settings, LongSupplier monotonicTime) {
         this.randomIndex = Objects.requireNonNull(randomIndex, "randomIndex");
+        this.monotonicTime = Objects.requireNonNull(monotonicTime, "monotonicTime");
+        adaptive = new AdaptiveWorkerSelector(settings, randomIndex);
     }
 
     /** Selects at most one candidate using the configured dispatch strategy. */
@@ -57,6 +70,7 @@ public final class WorkerSelectors {
             case DispatchOptions.ROUND_ROBIN -> selectRoundRobin(applicationName, executorName, sorted);
             case DispatchOptions.CONSISTENT_HASH -> selectConsistentHash(applicationName, executorName,
                     options.getHashKey(), sorted);
+            case DispatchOptions.ADAPTIVE -> adaptive.select(sorted, monotonicTime.getAsLong());
             default -> Optional.empty();
         };
     }

@@ -4,14 +4,17 @@ import dev.asteria.common.thread.NamedThreads;
 
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.LongAdder;
 
 /** Owns the one bounded execution pool shared by all connections of a Worker. */
 public final class WorkerContext implements AutoCloseable {
     private final ExecutorRegistry executors;
     private final ThreadPoolExecutor pool;
     private final int queueCapacity;
+    private final LongAdder capacityRejections = new LongAdder();
 
     public WorkerContext(ExecutorRegistry executors, int maxConcurrency, int queueCapacity) {
         this.executors = Objects.requireNonNull(executors);
@@ -21,7 +24,13 @@ public final class WorkerContext implements AutoCloseable {
         this.queueCapacity = queueCapacity == 0 ? maxConcurrency : queueCapacity;
         pool = new ThreadPoolExecutor(maxConcurrency, maxConcurrency, 0, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(this.queueCapacity), new NamedThreads("worker-execute"),
-                new ThreadPoolExecutor.AbortPolicy());
+                (work, executor) -> {
+                    if (executor.isShutdown()) {
+                        throw new RejectedExecutionException("Worker execution pool is closed");
+                    }
+                    capacityRejections.increment();
+                    throw new QueueFullException();
+                });
     }
 
     public ExecutorRegistry getExecutors() {
@@ -47,6 +56,10 @@ public final class WorkerContext implements AutoCloseable {
         pool.execute(work);
     }
 
+    long capacityRejectionCount() {
+        return capacityRejections.sum();
+    }
+
     /** Removes a task only while it remains queued; a false result means it may already be running. */
     public boolean removeQueued(Runnable work) {
         return pool.remove(work);
@@ -62,6 +75,12 @@ public final class WorkerContext implements AutoCloseable {
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    static final class QueueFullException extends RejectedExecutionException {
+        private QueueFullException() {
+            super("Worker execution queue is full");
         }
     }
 

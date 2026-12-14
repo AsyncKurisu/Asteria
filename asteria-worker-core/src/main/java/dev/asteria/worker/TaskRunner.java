@@ -1,5 +1,6 @@
 package dev.asteria.worker;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import dev.asteria.common.json.Json;
 import dev.asteria.common.thread.NamedThreads;
 import dev.asteria.protocol.MessageType;
@@ -26,6 +27,7 @@ final class TaskRunner implements AutoCloseable {
     private final int reportMaxAttempts;
     private final Duration reportRetryInterval;
     private final double leaseRenewRatio;
+    private final WorkerExecutionMetrics metrics;
     private final ConcurrentHashMap<String, TaskExecution> executions = new ConcurrentHashMap<>();
     private final ScheduledThreadPoolExecutor reportRetries = new ScheduledThreadPoolExecutor(
             1, new NamedThreads("worker-report-retry"));
@@ -40,11 +42,19 @@ final class TaskRunner implements AutoCloseable {
 
     TaskRunner(WorkerContext context, String workerId, Duration requestTimeout,
                int reportMaxAttempts, Duration reportRetryInterval, double leaseRenewRatio) {
+        this(context, workerId, requestTimeout, reportMaxAttempts, reportRetryInterval, leaseRenewRatio,
+                new WorkerExecutionMetrics());
+    }
+
+    TaskRunner(WorkerContext context, String workerId, Duration requestTimeout,
+               int reportMaxAttempts, Duration reportRetryInterval, double leaseRenewRatio,
+               WorkerExecutionMetrics metrics) {
         this.context = Objects.requireNonNull(context);
         this.workerId = Objects.requireNonNull(workerId);
         this.requestTimeout = Objects.requireNonNull(requestTimeout);
         this.reportMaxAttempts = reportMaxAttempts;
         this.reportRetryInterval = Objects.requireNonNull(reportRetryInterval);
+        this.metrics = Objects.requireNonNull(metrics);
         if (!Double.isFinite(leaseRenewRatio) || leaseRenewRatio <= 0 || leaseRenewRatio >= 1) {
             throw new IllegalArgumentException("Lease renewal ratio must be finite and strictly between zero and one");
         }
@@ -56,37 +66,53 @@ final class TaskRunner implements AutoCloseable {
         leaseRenewals.setRemoveOnCancelPolicy(true);
     }
 
+    JsonNode metricsSnapshot(long sequence) {
+        return metrics.snapshot(sequence);
+    }
+
     DispatchAck dispatch(Connection connection, DispatchTask task) {
+        if (closed) {
+            return refused(task, "Worker task runner is closed");
+        }
         long renewalInterval = task.getLeaseDurationMillis() == null ? 0
                 : Math.max(1, (long) Math.floor(task.getLeaseDurationMillis() * leaseRenewRatio));
         if (task.getLeaseDurationMillis() != null && renewalInterval >= task.getLeaseDurationMillis()) {
-            return new DispatchAck(task.getTaskId(), task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(),
-                    false, "Lease renewal interval must be shorter than the lease duration");
+            return refused(task, "Lease renewal interval must be shorter than the lease duration");
         }
         TaskExecutor executor = context.getExecutors().find(task.getExecutorName()).orElse(null);
         if (executor == null) {
-            return new DispatchAck(task.getTaskId(), task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(),
-                    false, "Unknown executor: " + task.getExecutorName());
+            return refused(task, "Unknown executor: " + task.getExecutorName());
         }
         TaskExecution execution = new TaskExecution(connection, task, executor, renewalInterval);
-        TaskExecution existing = executions.putIfAbsent(attemptKey(task), execution);
-        if (existing != null) {
-            boolean sameTask = existing.task.getJobId().equals(task.getJobId())
-                    && existing.task.getTaskId().equals(task.getTaskId())
-                    && existing.connection == connection
-                    && sameAttempt(existing.task, task);
-            return new DispatchAck(task.getTaskId(), task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(),
-                    sameTask, sameTask ? null : "Attempt identity is already in use by another task");
-        }
+        TaskExecution admitted;
         try {
-            context.execute(execution);
-            execution.afterSubmission();
-            return new DispatchAck(task.getTaskId(), task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(), true, null);
-        } catch (RejectedExecutionException rejected) {
-            executions.remove(attemptKey(task), execution);
+            admitted = executions.computeIfAbsent(attemptKey(task), ignored -> {
+                if (closed) {
+                    throw new RejectedExecutionException("Worker task runner is closed");
+                }
+                // Keep the mapping private until the bounded pool has accepted this execution.
+                context.execute(execution);
+                return execution;
+            });
+        } catch (WorkerContext.QueueFullException rejected) {
             return new DispatchAck(task.getTaskId(), task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(),
-                    false, "Worker execution queue is full or closed");
+                    false, rejected.getMessage(), DispatchAck.RejectionCode.QUEUE_FULL_BEFORE_START);
+        } catch (RejectedExecutionException rejected) {
+            return refused(task, "Worker execution pool is unavailable");
         }
+        if (admitted == execution) {
+            execution.afterSubmission();
+        } else if (!admitted.task.getJobId().equals(task.getJobId())
+                || admitted.connection != connection || !sameAttempt(admitted.task, task)) {
+            return refused(task, "Attempt identity is already in use by another task");
+        }
+        return new DispatchAck(task.getTaskId(), task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(),
+                true, null);
+    }
+
+    private static DispatchAck refused(DispatchTask task, String message) {
+        return new DispatchAck(task.getTaskId(), task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(),
+                false, message);
     }
 
     CancelResult cancel(Connection source, CancelTask request) {
@@ -164,6 +190,7 @@ final class TaskRunner implements AutoCloseable {
         private boolean renewalPending;
         private boolean renewalStopped;
         private boolean abandoned;
+        private boolean brokerFenced;
         private long renewSeq = 1;
 
         private TaskExecution(Connection connection, DispatchTask task, TaskExecutor executor, long renewalInterval) {
@@ -179,7 +206,7 @@ final class TaskRunner implements AutoCloseable {
                 if (state != ExecutionState.QUEUED) {
                     return;
                 }
-                if (abandoned || !connection.isOpen()) {
+                if (abandoned || closed || !connection.isOpen()) {
                     finishAbandonedLocked();
                     return;
                 }
@@ -223,7 +250,7 @@ final class TaskRunner implements AutoCloseable {
             }
 
             synchronized (this) {
-                if (abandoned || !connection.isOpen()) {
+                if (abandoned || closed || !connection.isOpen()) {
                     finishAbandonedLocked();
                     return;
                 }
@@ -249,8 +276,14 @@ final class TaskRunner implements AutoCloseable {
                     task.getExecutionId(), task.getAttemptNo(), task.getParameters(), task.getRunId());
             AttemptPayload finalReport;
             MessageType finalType;
+            long executionNanos = 0;
             try {
-                executor.execute(taskContext);
+                long startedAt = metrics.nanoTime();
+                try {
+                    executor.execute(taskContext);
+                } finally {
+                    executionNanos = metrics.nanoTime() - startedAt;
+                }
                 finalType = MessageType.TASK_SUCCESS;
                 finalReport = new TaskSuccess(task.getJobId(), task.getTaskId(),
                         task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(), workerId, Instant.now(), taskContext.getResult());
@@ -279,6 +312,9 @@ final class TaskRunner implements AutoCloseable {
                     finishStoppedLocked(cancelReason);
                     return;
                 }
+                if (!closed && connection.isOpen() && !brokerFenced) {
+                    metrics.record(finalType == MessageType.TASK_FAILED, executionNanos);
+                }
                 state = ExecutionState.DONE;
                 stopRenewalLocked();
             }
@@ -287,7 +323,7 @@ final class TaskRunner implements AutoCloseable {
         }
 
         private synchronized void afterSubmission() {
-            if (abandoned || !connection.isOpen()) {
+            if (abandoned || closed || !connection.isOpen()) {
                 abandon();
             }
         }
@@ -408,10 +444,14 @@ final class TaskRunner implements AutoCloseable {
             }
             if (reply != null && reply.getPayload() instanceof LeaseRenewAck ack
                     && sameAttempt(task, ack) && ack.getRenewSeq() == sequence
-                    && ack.getDisposition() == ReportDisposition.REJECTED
-                    && ("STALE_ATTEMPT".equals(ack.getRejectionCode())
-                        || "LEASE_EXPIRED".equals(ack.getRejectionCode()))) {
-                abandon();
+                    && ack.getDisposition() == ReportDisposition.REJECTED) {
+                if ("STALE_ATTEMPT".equals(ack.getRejectionCode())
+                        || "LEASE_EXPIRED".equals(ack.getRejectionCode())) {
+                    abandon();
+                } else {
+                    brokerFenced = "BROKER_FENCED".equals(ack.getRejectionCode());
+                    stopRenewalLocked();
+                }
                 return;
             }
             if (reply == null || !(reply.getPayload() instanceof LeaseRenewAck ack)

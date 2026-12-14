@@ -54,7 +54,7 @@ class Phase1E2ETest {
 
     @BeforeAll
     void startFiveProcesses() throws Exception {
-        fixture = new ClusterFixture(true, 3000, 3000, Duration.ofSeconds(3), 2, false, 64);
+        fixture = ClusterFixture.legacyExecutionRegression();
         Set<Long> pids = new HashSet<>();
         for (Child child : fixture.children) {
             assertTrue(child.process.isAlive(), child.logs());

@@ -29,6 +29,10 @@ Broker 不再续租 → 数据库确认 Bucket Lease 过期
 
 接管后的业务恢复保留已生成 Occurrence、Run/Job/Task/Attempt、Fixed Delay 完成反馈、Broadcast 目标和 DAG 释放事实。不得因为更换 owner 重建一整套执行记录，也不能将有效旧 Attempt 直接改成失败。
 
+延期占用保存在 Bucket 行。重启、接管或交接继续使用该行的额度和已用数量，当前 owner 通过原 Task CAS 释放延期。旧 epoch 无权占用或归还名额。
+
+Worker 拒收后的延期次数保存在 Task 上。接管使用原预算，保留未开始的终态 Attempt。旧 owner 的拒收 ACK 受原 Bucket grant 和 Attempt 身份校验约束。
+
 Bucket 默认 Lease 为 30s，续租周期 10s；Execution Lease 默认也是 30s，但它们是独立授权。故障注入用的短租约仅用于测试，不能作为生产恢复耗时承诺。
 
 ## 正常 Rebalance 与退出
@@ -45,7 +49,7 @@ Bucket 默认 Lease 为 30s，续租周期 10s；Execution Lease 默认也是 30
 - JVM 暂停时若持有数据库事务或锁，接管可能被阻塞；没有固定恢复 SLA。
 - 数据库不可用时不能凭缓存或本地时间擅自宣称新的所有权；同 Broker 恢复也不能复活已失效 Session。
 - 单机多 JVM 可以验证进程故障、连接故障和竞争，不等于物理主机、机房或 MySQL 自身高可用证明。
-- 当前没有自动扩缩容策略、负载自适应、Admission Control 或跨数据库容灾机制。
+- Worker 自适应选路和容量准入使用各 Broker 独立观察的容量快照。自动扩缩容和跨数据库容灾仍留待后续阶段。
 
 ## 现有验证
 

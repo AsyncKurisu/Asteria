@@ -34,6 +34,12 @@ Task 的 `timeoutMillis` 是逻辑 Task 总生命周期超时，自动重试不�
 
 Retry Policy 支持已发布旧固定间隔语义，以及指数退避、Jitter 和有限次数；不能静默改变旧配置行为。重试机会耗尽进入 DEAD。人工重试只增加一次机会，并按既有实现建立新的超时窗口，保留 executionId 与历史 Attempt。
 
+容量满且无法占用延期名额时，未分配 Task 以 `DELAYED_BACKLOG_FULL` 进入 DEAD，保留原 Attempt、自动重试预算和执行身份。查询返回 `rejectionReason` 和错误摘要。人工重试过载 DEAD 时，启用准入的 Bucket 若仍满额会返回 429；重新受理后清除当前拒绝原因，将原错误摘要留在人工操作记录。
+
+Worker 明确队满拒收时，已分配的 Attempt 保留为 `FAILED`，错误码为 `REJECTED_BEFORE_START`，开始时间为空。启用准入时，该证据可以让逻辑 Task 进入容量延期。延期计数跨自动重试、人工重开和接管保留。人工机会已经分配 Attempt 后遇到明确队满，则该机会以 `WORKER_QUEUE_FULL` 结案。旧 Attempt 序号和 token 保留在历史中。
+
+`attemptNo` 为物理分发历史编号，`maxAttempts = maxRetry + 1` 仍表达原失败链的预算。启用准入时，明确队满可以使物理 Attempt 总数超过 `maxAttempts`，这部分新增历史由独立的 `max-delay-count` 约束。
+
 已有 HTTP 入口包括 `GET /api/v1/tasks/dead`、`GET /api/v1/tasks/{id}`、`GET /api/v1/tasks/{id}/attempts`、`POST /api/v1/tasks/{id}/manual-retry`。是否可重试仍由状态、版本和并发条件校验，不能通过直接修改表来强行恢复。
 
 ## Execution Lease
@@ -52,5 +58,5 @@ Broker Bucket 接管与执行租约是两级恢复：新 Broker 获得 Bucket �
 
 保证是 **At-Least-Once Delivery + Idempotent Execution Support**。旧执行失去 Asteria 内部写权时，业务线程可能仍在运行，已经发生的数据库外副作用不能回滚。支付、通知等外部系统需要业务幂等或外部 Fencing，不宣称 Exactly-Once。
 
-当前不包含 Adaptive、Admission、集群背压或任务分片；恢复能力不构成固定时间 SLA。实际故障证据与未解决问题见 [验证](validation.md)。
+首次执行和到期重试均在分配 Attempt 前经过容量准入。临时超载会持久化 `DELAYED`，Failover 接纳该 Run 时保留延期时间并由新 owner 到期释放。单纯延期和释放只更新 Task，Job/Run 仍按原等待语义聚合。总截止到达或 Broker 内部取消时，未分配的 Task 收敛为 DEAD，保存结束原因和最近延期原因，并按既有规则聚合。已下发的 Attempt 继续遵循执行租约规则。实际故障证据见 [验证](validation.md)。
 

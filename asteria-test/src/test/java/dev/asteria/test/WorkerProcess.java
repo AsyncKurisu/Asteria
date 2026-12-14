@@ -46,18 +46,15 @@ public final class WorkerProcess {
     private final Map<String, Map<Integer, JsonNode>> observedContexts = new ConcurrentHashMap<>();
     private final Set<String> interruptedTasks = ConcurrentHashMap.newKeySet();
 
-    private WorkerProcess(String id, int rpcA, int rpcB, long heartbeatMillis, long requestTimeoutMillis) {
-        this(id, List.of(rpcA, rpcB), heartbeatMillis, requestTimeoutMillis);
-    }
-
-    private WorkerProcess(String id, List<Integer> rpcPorts, long heartbeatMillis, long requestTimeoutMillis) {
+    private WorkerProcess(String id, List<Integer> rpcPorts, long heartbeatMillis, long requestTimeoutMillis,
+                          int maxConcurrency) {
         this.id = id;
         Map<String, TaskExecutor> executors = new HashMap<>();
         executors.put("execute", this::execute);
         if (id.equals("worker-A")) {
             executors.put("only-A", this::execute);
         }
-        context = new WorkerContext(new ExecutorRegistry(executors), 1, 1);
+        context = new WorkerContext(new ExecutorRegistry(executors), maxConcurrency, 1);
         runtime = new WorkerRuntime(id, "phase1-e2e", "127.0.0.1", 0,
                 Map.of("region", Set.of(id.equals("worker-A") ? "east" : "west")), context,
                 rpcPorts.stream().map(port -> new InetSocketAddress("127.0.0.1", port)).toList(),
@@ -105,7 +102,8 @@ public final class WorkerProcess {
                 }
             }
         }
-        long delay = parameters.path("durationMillis").asLong();
+        long delay = Math.addExact(parameters.path("durationMillis").asLong(),
+                parameters.path("workerExtraDelayMillis").path(id).asLong());
         if (delay > 0) {
             Thread.sleep(delay);
         }
@@ -194,6 +192,13 @@ public final class WorkerProcess {
 
     private Object command(JsonNode command) throws Exception {
         switch (command.path("command").asText()) {
+            case "jvm-sample": {
+                var sample = JvmTestTelemetry.sample();
+                var capacity = context.capacity();
+                sample.put("activeCount", capacity.getActiveCount());
+                sample.put("queuedCount", capacity.getQueuedCount());
+                return sample;
+            }
             case "status":
                 Map<String, Integer> counts = new HashMap<>();
                 calls.forEach((task, count) -> counts.put(task, count.get()));
@@ -292,11 +297,12 @@ public final class WorkerProcess {
         int controlIndex = brokerList ? 2 : 3;
         long heartbeatMillis = args.length > controlIndex + 1 ? Long.parseLong(args[controlIndex + 1]) : 100;
         long requestTimeoutMillis = args.length > controlIndex + 2 ? Long.parseLong(args[controlIndex + 2]) : 3000;
+        int maxConcurrency = args.length > controlIndex + 3 ? Integer.parseInt(args[controlIndex + 3]) : 1;
         List<Integer> ports = brokerList
                 ? java.util.Arrays.stream(args[1].substring("brokers=".length()).split(","))
                         .map(Integer::parseInt).toList()
                 : List.of(Integer.parseInt(args[1]), Integer.parseInt(args[2]));
-        WorkerProcess worker = new WorkerProcess(args[0], ports, heartbeatMillis, requestTimeoutMillis);
+        WorkerProcess worker = new WorkerProcess(args[0], ports, heartbeatMillis, requestTimeoutMillis, maxConcurrency);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             worker.gates.values().forEach(CountDownLatch::countDown);
             worker.runtime.close();

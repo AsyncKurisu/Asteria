@@ -29,6 +29,10 @@ public final class TaskData {
     private final Instant nextRetryAt;
     private final Instant deadAt;
     private final long lastFencingToken;
+    private final Instant nextDispatchAt;
+    private final DelayReason delayReason;
+    private final long delayCount;
+    private final RejectionReason rejectionReason;
 
     public TaskData(String id,
             String jobId,
@@ -78,10 +82,41 @@ public final class TaskData {
                     String errorStackTrace, Instant createdTime, Instant startedTime, Instant finishedTime,
                     int retryCount, Instant timeoutAt, Instant cancelRequestedAt, Instant updatedTime,
                     long version, Instant nextRetryAt, Instant deadAt, long lastFencingToken) {
+        this(id, jobId, executionId, currentAttemptNo, workerId, targetWorkerId, status, result,
+                errorMessage, errorStackTrace, createdTime, startedTime, finishedTime, retryCount,
+                timeoutAt, cancelRequestedAt, updatedTime, version, nextRetryAt, deadAt, lastFencingToken,
+                null, null, 0);
+    }
+
+    public TaskData(String id, String jobId, String executionId, int currentAttemptNo, String workerId,
+                    String targetWorkerId, String status, String result, String errorMessage,
+                    String errorStackTrace, Instant createdTime, Instant startedTime, Instant finishedTime,
+                    int retryCount, Instant timeoutAt, Instant cancelRequestedAt, Instant updatedTime,
+                    long version, Instant nextRetryAt, Instant deadAt, long lastFencingToken,
+                    Instant nextDispatchAt, DelayReason delayReason, long delayCount) {
+        this(id, jobId, executionId, currentAttemptNo, workerId, targetWorkerId, status, result,
+                errorMessage, errorStackTrace, createdTime, startedTime, finishedTime, retryCount,
+                timeoutAt, cancelRequestedAt, updatedTime, version, nextRetryAt, deadAt, lastFencingToken,
+                nextDispatchAt, delayReason, delayCount, null);
+    }
+
+    public TaskData(String id, String jobId, String executionId, int currentAttemptNo, String workerId,
+                    String targetWorkerId, String status, String result, String errorMessage,
+                    String errorStackTrace, Instant createdTime, Instant startedTime, Instant finishedTime,
+                    int retryCount, Instant timeoutAt, Instant cancelRequestedAt, Instant updatedTime,
+                    long version, Instant nextRetryAt, Instant deadAt, long lastFencingToken,
+                    Instant nextDispatchAt, DelayReason delayReason, long delayCount, RejectionReason rejectionReason) {
         Objects.requireNonNull(executionId, "Execution ID required");
         Objects.requireNonNull(updatedTime, "Updated time required");
-        if (currentAttemptNo < 0 || retryCount < 0 || version < 0 || lastFencingToken < 0) {
+        if (currentAttemptNo < 0 || retryCount < 0 || version < 0 || lastFencingToken < 0 || delayCount < 0) {
             throw new IllegalArgumentException("Task counters must be nonnegative");
+        }
+        boolean delayed = "DELAYED".equals(status);
+        if (delayed != (nextDispatchAt != null) || (delayed && (delayReason == null || delayCount == 0))) {
+            throw new IllegalArgumentException("DELAYED requires a dispatch time, reason and positive delay count");
+        }
+        if (rejectionReason != null && !"DEAD".equals(status)) {
+            throw new IllegalArgumentException("A rejected Task must be DEAD");
         }
         this.id = id;
         this.jobId = jobId;
@@ -104,6 +139,10 @@ public final class TaskData {
         this.nextRetryAt = nextRetryAt;
         this.deadAt = deadAt;
         this.lastFencingToken = lastFencingToken;
+        this.nextDispatchAt = nextDispatchAt;
+        this.delayReason = delayReason;
+        this.delayCount = delayCount;
+        this.rejectionReason = rejectionReason;
     }
 
     public String getId() {
@@ -191,5 +230,23 @@ public final class TaskData {
     @JsonSerialize(using = ToStringSerializer.class)
     public long getLastFencingToken() {
         return lastFencingToken;
+    }
+
+    /** Time at which a current DELAYED Task may be released. */
+    public Instant getNextDispatchAt() {
+        return nextDispatchAt;
+    }
+
+    public DelayReason getDelayReason() {
+        return delayReason;
+    }
+
+    /** Cumulative successful deferrals of this logical Task, independent of its retry count. */
+    public long getDelayCount() {
+        return delayCount;
+    }
+
+    public RejectionReason getRejectionReason() {
+        return rejectionReason;
     }
 }

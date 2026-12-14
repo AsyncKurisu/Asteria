@@ -609,7 +609,7 @@ class BrokerExecutionRecoveryE2ETest {
 
     @Test
     void newOwnerCrashBetweenBoundedRunAdoptionBatchesResumesAtNextEpoch() throws Exception {
-        try (ClusterFixture f = new ClusterFixture(3, Duration.ofSeconds(3), 8);
+        try (ClusterFixture f = ClusterFixture.boundedRunAdoption();
              JvmPause recoveringB = JvmPause.attach(f.b.debugPort);
              JvmPause holdC = JvmPause.attach(f.c.debugPort)) {
             String trigger = f.triggerOwned("A", Map.of("executionMode", "BROADCAST",

@@ -21,14 +21,17 @@ import java.util.function.Function;
 
 /** Ordinary-task persistence. Network calls never run inside these transactions. */
 public final class JdbcTaskStore {
+    private static final String DATABASE_NOW_MS = "CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)";
+    private static final RetryPolicy NO_RETRY = RetryPolicy.fixed(0, 0);
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final String brokerId;
     private final JdbcBucketStore buckets;
     private final TaskAttemptRepository attempts;
-    private final TaskStateMachine stateMachine = new TaskStateMachine();
+    private final TaskStateMachine stateMachine;
     private final java.util.function.DoubleSupplier jitter;
     private final Duration leaseDuration;
+    private final boolean admissionEnabled;
     private BucketWriteGuard guard;
     private BucketAuthorization authorization;
     private BrokerSession session;
@@ -50,6 +53,11 @@ public final class JdbcTaskStore {
     /** Configures database-time allocation and renewal duration. */
     public JdbcTaskStore(DataSource source, String brokerId, java.util.function.DoubleSupplier jitter,
                          Duration leaseDuration) {
+        this(source, brokerId, jitter, leaseDuration, true, TaskStateMachine.DEFAULT_MAX_DELAY_COUNT);
+    }
+
+    private JdbcTaskStore(DataSource source, String brokerId, java.util.function.DoubleSupplier jitter,
+                          Duration leaseDuration, boolean admissionEnabled, int maxDelayCount) {
         if (brokerId == null || brokerId.isBlank()) {
             throw new IllegalArgumentException("Stable Broker ID required");
         }
@@ -63,6 +71,8 @@ public final class JdbcTaskStore {
             throw new IllegalArgumentException("Lease duration exceeds millisecond range", overflow);
         }
         this.leaseDuration = leaseDuration;
+        this.admissionEnabled = admissionEnabled;
+        this.stateMachine = new TaskStateMachine(maxDelayCount);
         buckets = new JdbcBucketStore(source);
         attempts = new TaskAttemptRepository(source);
         jdbc = new JdbcTemplate(source);
@@ -79,8 +89,27 @@ public final class JdbcTaskStore {
     }
 
     public JdbcTaskStore(DataSource source, BrokerSession session, BucketAuthorization authorization,
+                         Duration leaseDuration, boolean admissionEnabled) {
+        this(source, session, authorization, leaseDuration, admissionEnabled, TaskStateMachine.DEFAULT_MAX_DELAY_COUNT);
+    }
+
+    /** Applies a per-Task capacity delay budget alongside the existing per-Bucket occupancy limit. */
+    public JdbcTaskStore(DataSource source, BrokerSession session, BucketAuthorization authorization,
+                         Duration leaseDuration, boolean admissionEnabled, int maxDelayCount) {
+        this(source, session, authorization, () -> java.util.concurrent.ThreadLocalRandom.current().nextDouble(),
+                leaseDuration, admissionEnabled, maxDelayCount);
+    }
+
+    public JdbcTaskStore(DataSource source, BrokerSession session, BucketAuthorization authorization,
                          java.util.function.DoubleSupplier jitter, Duration leaseDuration) {
-        this(source, Objects.requireNonNull(session, "Broker session required").getBrokerId(), jitter, leaseDuration);
+        this(source, session, authorization, jitter, leaseDuration, true, TaskStateMachine.DEFAULT_MAX_DELAY_COUNT);
+    }
+
+    private JdbcTaskStore(DataSource source, BrokerSession session, BucketAuthorization authorization,
+                          java.util.function.DoubleSupplier jitter, Duration leaseDuration, boolean admissionEnabled,
+                          int maxDelayCount) {
+        this(source, Objects.requireNonNull(session, "Broker session required").getBrokerId(), jitter, leaseDuration,
+                admissionEnabled, maxDelayCount);
         this.session = session;
         this.authorization = Objects.requireNonNull(authorization, "Bucket authorization required");
         this.guard = new BucketWriteGuard(source, session, authorization);
@@ -283,6 +312,7 @@ public final class JdbcTaskStore {
             if (!trigger.isEnabled() || trigger.getPublishedRevision() == null) {
                 throw new IllegalStateException("Trigger must be published and enabled");
             }
+            requireBacklogRoom(scope);
             String configuration = publishedConfiguration(triggerId, trigger.getPublishedRevision());
             List<String> targets = targetResolver == null ? null : targetResolver.apply(configuration);
             RunData run = createRunRecords(triggerId, trigger.getPublishedRevision(), null, now, targets, scope);
@@ -463,7 +493,7 @@ public final class JdbcTaskStore {
             }
             TaskAttempt previousAttempt = previous.getCurrentAttemptNo() == 0 ? null : attempts.lockCurrent(previous);
             boolean continuesGrant = switch (event.getType()) {
-                case STARTED, DISPATCH_ACK, DISPATCH_REJECTED, DISPATCH_NOT_SENT -> true;
+                case STARTED, DISPATCH_ACK, DISPATCH_REJECTED, DISPATCH_NOT_SENT, WORKER_CAPACITY_REJECTED -> true;
                 default -> false;
             };
             if (continuesGrant && previousAttempt != null
@@ -475,9 +505,17 @@ public final class JdbcTaskStore {
                 return new TaskTransitionResult(TransitionDisposition.REJECTED, previous, previousAttempt,
                         "Manual retry requires a failed, fully settled Run without UNKNOWN");
             }
-            boolean manualExecution = jdbc.queryForObject(
+            boolean dispatchDelayEvent = switch (event.getType()) {
+                case CAPACITY_DELAY, DELAY_DUE, CANCEL_DELAYED -> true;
+                default -> false;
+            };
+            boolean workerCapacityRejected = event.getType() == TaskEvent.Type.WORKER_CAPACITY_REJECTED;
+            boolean deferredDeadlineCheck = previous.getDelayReason() != null
+                    && (event.getType() == TaskEvent.Type.EXPIRE_UNASSIGNED
+                        || event.getType() == TaskEvent.Type.ROUTING_FAILED);
+            boolean manualExecution = !dispatchDelayEvent && jdbc.queryForObject(
                     "SELECT COUNT(*) FROM ast_task_manual_retries WHERE task_id=?", Long.class, previous.getId()) > 0;
-            RetryPolicy policy = retryPolicy(previous.getId());
+            RetryPolicy policy = dispatchDelayEvent || workerCapacityRejected ? NO_RETRY : retryPolicy(previous.getId());
             Instant deadline = manual ? manualDeadline(previous.getId(), event.getNow()) : null;
             boolean allocating = event.getType() == TaskEvent.Type.PREPARE_DISPATCH
                     || event.getType() == TaskEvent.Type.PREPARE_RETRY;
@@ -487,12 +525,19 @@ public final class JdbcTaskStore {
                         case STARTED, SUCCESS, FAILED, STOPPED, DISPATCH_ACK -> true;
                         default -> false;
                     };
-            Instant grantedAt = allocating || recovering || checkingGrant ? databaseTime() : event.getNow();
-            TaskEvent effective = recovering ? event.atDatabaseTime(grantedAt) : event;
+            boolean useDatabaseEventTime = recovering || dispatchDelayEvent || workerCapacityRejected || deferredDeadlineCheck;
+            Instant grantedAt = allocating || checkingGrant || useDatabaseEventTime
+                    ? databaseTime() : event.getNow();
+            TaskEvent effective = useDatabaseEventTime ? event.atDatabaseTime(grantedAt) : event;
+            boolean delaySlotAvailable = (event.getType() != TaskEvent.Type.CAPACITY_DELAY && !workerCapacityRejected)
+                    || backlogHasRoom(scope.getBucketId());
             TaskTransitionResult result = stateMachine.transition(previous, previousAttempt, effective,
-                    policy, jitter, manualExecution, deadline, grantedAt, leaseDuration);
+                    policy, jitter, manualExecution, deadline, grantedAt, leaseDuration, delaySlotAvailable);
             if (!result.isApplied()) {
                 return result;
+            }
+            if (manual && previous.getRejectionReason() == RejectionReason.DELAYED_BACKLOG_FULL) {
+                requireBacklogRoom(scope);
             }
             TaskData next = result.getTask();
             TaskAttempt nextAttempt = result.getAttempt();
@@ -513,12 +558,15 @@ public final class JdbcTaskStore {
                 restoreWorkflowDependents(previous);
             }
             persistTask(previous, next);
-            String oldRunStatus = jdbc.queryForObject("SELECT r.status FROM ast_runs r JOIN ast_jobs j "
-                    + "ON j.run_id=r.id WHERE j.id=?", String.class, next.getJobId());
-            String runStatus = aggregate(next, next.getStatus(), next.getResult(), next.getErrorMessage(),
-                    millis(next.getFinishedTime()));
-            if (!terminal(oldRunStatus) && terminal(runStatus)) {
-                scheduleFeedback(next.getJobId(), effective.getNow());
+            updateDelayedCount(scope, previous, next);
+            if (!dispatchDelayEvent || taskTerminal(next.getStatus())) {
+                String oldRunStatus = jdbc.queryForObject("SELECT r.status FROM ast_runs r JOIN ast_jobs j "
+                        + "ON j.run_id=r.id WHERE j.id=?", String.class, next.getJobId());
+                String runStatus = aggregate(next, next.getStatus(), next.getResult(), next.getErrorMessage(),
+                        millis(next.getFinishedTime()));
+                if (!terminal(oldRunStatus) && terminal(runStatus)) {
+                    scheduleFeedback(next.getJobId(), effective.getNow());
+                }
             }
             writeGuard().beforeCommit(scope, manual);
             TaskAttempt persisted = next.getCurrentAttemptNo() == 0 ? null
@@ -645,8 +693,13 @@ public final class JdbcTaskStore {
     }
 
     private Instant databaseTime() {
-        Long millis = jdbc.queryForObject("SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED)", Long.class);
+        Long millis = jdbc.queryForObject("SELECT " + DATABASE_NOW_MS, Long.class);
         return Instant.ofEpochMilli(Objects.requireNonNull(millis, "Database time required"));
+    }
+
+    /** Captures the database cutoff used for one rotation of the delayed task scanner. */
+    public Instant databaseObservationTime() {
+        return databaseTime();
     }
 
     /** Returns retry candidates without mutating their captured versions. */
@@ -658,17 +711,61 @@ public final class JdbcTaskStore {
         int changed = jdbc.update("""
                 UPDATE ast_tasks SET worker_id=?,status=?,current_attempt_no=?,result=?,error_message=?,
                     error_stack_trace=?,started_at_ms=?,finished_at_ms=?,retry_count=?,next_retry_at_ms=?,
-                    cancel_requested_at_ms=?,updated_at_ms=?,version=?,timeout_at_ms=?,dead_at_ms=?,last_fencing_token=?
+                    cancel_requested_at_ms=?,updated_at_ms=?,version=?,timeout_at_ms=?,dead_at_ms=?,last_fencing_token=?,
+                    next_dispatch_at_ms=?,delay_reason=?,delay_count=?,rejection_reason=?
                 WHERE id=? AND execution_id=? AND current_attempt_no=? AND status=? AND version=? AND last_fencing_token=?
                 """, next.getWorkerId(), next.getStatus(), next.getCurrentAttemptNo(), next.getResult(),
                 next.getErrorMessage(), next.getErrorStackTrace(), millis(next.getStartedTime()),
                 millis(next.getFinishedTime()), next.getRetryCount(), millis(next.getNextRetryAt()),
                 millis(next.getCancelRequestedAt()), next.getUpdatedTime().toEpochMilli(), next.getVersion(),
-                millis(next.getTimeoutAt()), millis(next.getDeadAt()), next.getLastFencingToken(), previous.getId(), previous.getExecutionId(),
+                millis(next.getTimeoutAt()), millis(next.getDeadAt()), next.getLastFencingToken(),
+                millis(next.getNextDispatchAt()), next.getDelayReason() == null ? null : next.getDelayReason().name(),
+                next.getDelayCount(), next.getRejectionReason() == null ? null : next.getRejectionReason().name(),
+                previous.getId(), previous.getExecutionId(),
                 previous.getCurrentAttemptNo(),
                 previous.getStatus(), previous.getVersion(), previous.getLastFencingToken());
         if (changed != 1) {
             throw new org.springframework.dao.OptimisticLockingFailureException("Task changed: " + previous.getId());
+        }
+    }
+
+    private void requireBacklogRoom(BucketWriteScope scope) {
+        if (admissionEnabled && !backlogHasRoom(scope.getBucketId())) {
+            writeGuard().beforeCommit(scope, true);
+            throw new DelayedBacklogFullException(scope.getBucketId());
+        }
+    }
+
+    /** Cluster gauge from the persisted Bucket counters, sampled outside admission transactions. */
+    public long delayedTaskCount() {
+        return jdbc.queryForObject("SELECT COALESCE(SUM(delayed_task_count),0) FROM ast_buckets", Long.class);
+    }
+
+    /** Reads the current count even if earlier Trigger reads created a repeatable-read snapshot. */
+    private boolean backlogHasRoom(int bucketId) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT b.delayed_task_count <
+                    (COALESCE(c.max_delayed_tasks,GREATEST(?,c.bucket_count)) DIV c.bucket_count)
+                    + IF(b.id < MOD(COALESCE(c.max_delayed_tasks,GREATEST(?,c.bucket_count)), c.bucket_count), 1, 0)
+                FROM ast_buckets b JOIN ast_cluster_config c ON c.id=1
+                WHERE b.id=? FOR UPDATE OF b
+                """, Boolean.class, DelayedBacklog.DEFAULT_LIMIT, DelayedBacklog.DEFAULT_LIMIT, bucketId));
+    }
+
+    private void updateDelayedCount(BucketWriteScope scope, TaskData previous, TaskData next) {
+        boolean wasDelayed = "DELAYED".equals(previous.getStatus());
+        boolean isDelayed = "DELAYED".equals(next.getStatus());
+        if (wasDelayed != isDelayed) {
+            int delta = isDelayed ? 1 : -1;
+            if (jdbc.update("""
+                    UPDATE ast_buckets SET delayed_task_count=delayed_task_count+?
+                    WHERE id=? AND owner_broker_id=? AND owner_instance_id=? AND epoch=?
+                        AND delayed_task_count+? >= 0
+                    """, delta, scope.getBucketId(), scope.getBrokerId(), scope.getInstanceId(),
+                    scope.getEpoch(), delta) != 1) {
+                throw new org.springframework.dao.OptimisticLockingFailureException(
+                        "Could not reconcile DELAYED transition for Bucket " + scope.getBucketId());
+            }
         }
     }
 
@@ -691,9 +788,55 @@ public final class JdbcTaskStore {
                 now.toEpochMilli(), now.toEpochMilli(), limit);
     }
 
+    /** Captures one database-owned READY page. Callers must check each captured local scope before dispatch. */
+    public List<ScopedTaskCandidate> readyTaskCandidates(Instant now, String afterTaskId, int limit) {
+        String eligible = "t.status='READY' AND (t.timeout_at_ms IS NULL OR t.timeout_at_ms>?)";
+        long nowMillis = now.toEpochMilli();
+        return afterTaskId == null
+                ? readScopedTasks(eligible + " ORDER BY t.id LIMIT ?", nowMillis, limit)
+                : readScopedTasks(eligible + " AND t.id>? ORDER BY t.id LIMIT ?", nowMillis, afterTaskId, limit);
+    }
+
+    /** Pages retries due at the start of this rotation, including candidates outside the current local grant view. */
+    public List<ScopedTaskCandidate> dueRetryTaskCandidates(Instant now, Instant dueThrough, Instant afterRetryAt,
+                                                           String afterTaskId, int limit) {
+        String eligible = "t.status='RETRY_WAIT' AND t.next_retry_at_ms<=?"
+                + " AND (t.timeout_at_ms IS NULL OR t.timeout_at_ms>?)";
+        String ordered = " ORDER BY t.next_retry_at_ms,t.id LIMIT ?";
+        long nowMillis = now.toEpochMilli();
+        long dueMillis = Math.min(nowMillis, dueThrough.toEpochMilli());
+        if (afterRetryAt == null) {
+            return readScopedTasks(eligible + ordered, dueMillis, nowMillis, limit);
+        }
+        long afterMillis = afterRetryAt.toEpochMilli();
+        return readScopedTasks(eligible + " AND (t.next_retry_at_ms>? OR (t.next_retry_at_ms=? AND t.id>?))" + ordered,
+                dueMillis, nowMillis, afterMillis, afterMillis, Objects.requireNonNull(afterTaskId), limit);
+    }
+
+    /** Pages database-owned delayed tasks. Each event must revalidate the captured local grant and row version. */
+    public List<ScopedTaskCandidate> dueDelayedTaskCandidates(Instant dueThrough, Instant afterDueAt,
+                                                             String afterTaskId, int limit) {
+        if (limit < 1 || (afterDueAt == null) != (afterTaskId == null)) {
+            throw new IllegalArgumentException("Delay scan requires a positive limit and complete cursor");
+        }
+        if (!permitted.getAsBoolean()) {
+            return List.of();
+        }
+        String eligible = "t.status='DELAYED' AND t.next_dispatch_at_ms<=LEAST(?," + DATABASE_NOW_MS + ")";
+        String ordered = " ORDER BY t.next_dispatch_at_ms,t.id LIMIT ?";
+        long cutoff = Objects.requireNonNull(dueThrough, "Delay scan cutoff required").toEpochMilli();
+        if (afterDueAt == null) {
+            return readScopedTasks(eligible + ordered, cutoff, limit);
+        }
+        long afterMillis = afterDueAt.toEpochMilli();
+        return readScopedTasks(eligible
+                + " AND (t.next_dispatch_at_ms>? OR (t.next_dispatch_at_ms=? AND t.id>?))" + ordered,
+                cutoff, afterMillis, afterMillis, afterTaskId, limit);
+    }
+
     public List<ScopedTaskCandidate> expiredTaskCandidates(Instant now, int limit) {
         return scopedTasks("t.timeout_at_ms IS NOT NULL AND t.timeout_at_ms<=? "
-                + "AND t.status IN ('READY','DISPATCHING','DISPATCHED','RUNNING','RETRY_WAIT') "
+                + "AND t.status IN ('READY','DISPATCHING','DISPATCHED','RUNNING','RETRY_WAIT','DELAYED') "
                 + "ORDER BY t.timeout_at_ms,t.id LIMIT ?", now.toEpochMilli(), limit);
     }
 
@@ -707,6 +850,11 @@ public final class JdbcTaskStore {
     }
 
     private List<ScopedTaskCandidate> scopedTasks(String predicate, Object... args) {
+        return readScopedTasks(predicate, args).stream()
+                .filter(candidate -> authorization.isCurrent(candidate.getScope())).toList();
+    }
+
+    private List<ScopedTaskCandidate> readScopedTasks(String predicate, Object... args) {
         if (session == null || !session.isValid()) {
             return List.of();
         }
@@ -714,14 +862,13 @@ public final class JdbcTaskStore {
         parameters[0] = brokerId;
         parameters[1] = session.getInstanceId();
         System.arraycopy(args, 0, parameters, 2, args.length);
-        List<ScopedTaskCandidate> rows = jdbc.query("SELECT t.*,r.bucket_id AS scope_bucket,b.epoch AS scope_epoch "
+        return jdbc.query("SELECT t.*,r.bucket_id AS scope_bucket,b.epoch AS scope_epoch "
                 + "FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id JOIN ast_runs r ON r.id=j.run_id "
                 + "JOIN ast_buckets b ON b.id=r.bucket_id WHERE r.broker_id=? AND b.owner_broker_id=r.broker_id "
                 + "AND b.owner_instance_id=? AND r.owner_epoch=b.epoch AND b.state IN ('ACTIVE','DRAINING') "
                 + "AND b.lease_expire_at_ms>CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED) AND " + predicate,
                 (rs, index) -> new ScopedTaskCandidate(mapTask(rs), new BucketWriteScope(
                         rs.getInt("scope_bucket"), brokerId, session.getInstanceId(), rs.getLong("scope_epoch"))), parameters);
-        return rows.stream().filter(candidate -> authorization.isCurrent(candidate.getScope())).toList();
     }
 
     private RetryPolicy retryPolicy(String taskId) {
@@ -735,7 +882,11 @@ public final class JdbcTaskStore {
 
     private String aggregate(TaskData task, String target, String result, String error, Long finished) {
         jdbc.query("SELECT id FROM ast_jobs WHERE id=? FOR UPDATE", (rs, row) -> rs.getString(1), task.getJobId());
-        List<String> states = jdbc.query("SELECT status FROM ast_tasks WHERE job_id=? ORDER BY id FOR UPDATE",
+        List<String> states = jdbc.query("""
+                SELECT CASE WHEN status='DELAYED' AND next_retry_at_ms IS NOT NULL THEN 'RETRY_WAIT'
+                    WHEN status='DELAYED' THEN 'READY' ELSE status END
+                FROM ast_tasks WHERE job_id=? ORDER BY id FOR UPDATE
+                """,
                 (rs, row) -> rs.getString(1), task.getJobId());
         String jobStatus;
         if (states.contains("UNKNOWN")) {
@@ -1043,6 +1194,8 @@ public final class JdbcTaskStore {
     }
 
     private TaskData mapTask(ResultSet rs) throws SQLException {
+        String reason = rs.getString("delay_reason");
+        String rejection = rs.getString("rejection_reason");
         return new TaskData(rs.getString("id"), rs.getString("job_id"), rs.getString("execution_id"),
                 rs.getInt("current_attempt_no"), rs.getString("worker_id"),
                 rs.getString("target_worker_id"), rs.getString("status"),
@@ -1050,7 +1203,9 @@ public final class JdbcTaskStore {
                 time(rs, "created_at_ms"), time(rs, "started_at_ms"), time(rs, "finished_at_ms"),
                 rs.getInt("retry_count"), time(rs, "timeout_at_ms"), time(rs, "cancel_requested_at_ms"),
                 time(rs, "updated_at_ms"), rs.getLong("version"), time(rs, "next_retry_at_ms"), time(rs, "dead_at_ms"),
-                rs.getLong("last_fencing_token"));
+                rs.getLong("last_fencing_token"), time(rs, "next_dispatch_at_ms"),
+                reason == null ? null : DelayReason.valueOf(reason), rs.getLong("delay_count"),
+                rejection == null ? null : RejectionReason.valueOf(rejection));
     }
 
     private static Instant time(ResultSet rs, String column) throws SQLException {
@@ -1307,7 +1462,7 @@ public final class JdbcTaskStore {
                     (t.current_attempt_no>0 AND a.id IS NULL)
                     OR EXISTS(SELECT 1 FROM ast_task_attempts h WHERE h.task_id=t.id
                         AND h.attempt_no<>t.current_attempt_no AND h.status NOT IN ('SUCCESS','FAILED','TIMED_OUT','LOST'))
-                    OR (t.status IN ('READY','RETRY_WAIT') AND a.id IS NOT NULL
+                    OR (t.status IN ('READY','RETRY_WAIT','DELAYED') AND a.id IS NOT NULL
                         AND a.status NOT IN ('SUCCESS','FAILED','TIMED_OUT','LOST'))
                     OR (t.status IN ('DISPATCHING','DISPATCHED','RUNNING','CANCEL_REQUESTED','UNKNOWN') AND (
                         a.id IS NULL OR a.status<>t.status OR a.worker_id<>t.worker_id OR t.worker_id IS NULL

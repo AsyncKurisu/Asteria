@@ -58,19 +58,27 @@ public final class JdbcBucketStore {
 
     /** Initializes once using sorted distinct IDs; existing ownership is never reassigned. */
     public void initialize(int count, List<String> initialIds) {
-        initializeInternal(count, initialIds, null);
+        initializeInternal(count, initialIds, null, null);
     }
 
     public void initializeForSession(int count, List<String> initialIds, BrokerSession session) {
+        initializeForSession(count, initialIds, session, null);
+    }
+
+    /** Binds the cluster delay limit during production initialization, before work can be admitted. */
+    public void initializeForSession(int count, List<String> initialIds, BrokerSession session, Integer maxDelayedTasks) {
         if (session == null || !session.belongsTo(source) || !session.isValid()) {
             throw new BrokerFencedException("Current Broker session required");
         }
-        initializeInternal(count, initialIds, session);
+        initializeInternal(count, initialIds, session, maxDelayedTasks);
     }
 
-    private void initializeInternal(int count, List<String> initialIds, BrokerSession session) {
+    private void initializeInternal(int count, List<String> initialIds, BrokerSession session, Integer maxDelayedTasks) {
         if (count <= 0 || initialIds == null || initialIds.isEmpty()) {
             throw new IllegalArgumentException("Positive bucket count and initial Broker IDs required");
+        }
+        if (maxDelayedTasks != null) {
+            DelayedBacklog.bucketLimit(maxDelayedTasks, count, 0);
         }
         initialIds.forEach(JdbcBucketStore::validateId);
         List<String> ids = initialIds.stream().distinct().sorted().toList();
@@ -115,10 +123,31 @@ public final class JdbcBucketStore {
             if (actualCount != count || validCount != count) {
                 throw new IllegalStateException("Persisted Bucket ownership map is incomplete or invalid");
             }
+            if (maxDelayedTasks != null) {
+                initializeBacklogLimit(count, maxDelayedTasks, (Number) config.get("max_delayed_tasks"));
+            }
             if (session != null && !session.isValid()) {
                 throw new BrokerFencedException("Broker session no longer current");
             }
         });
+    }
+
+    private void initializeBacklogLimit(int count, int maxDelayedTasks, Number persisted) {
+        if (persisted != null) {
+            if (persisted.intValue() != maxDelayedTasks) {
+                throw new IllegalStateException("Delayed backlog limit differs from persisted cluster configuration");
+            }
+            return;
+        }
+        List<Integer> overLimit = jdbc.query("""
+                SELECT id FROM ast_buckets
+                WHERE delayed_task_count > (? DIV ?) + IF(id < MOD(?,?),1,0)
+                ORDER BY id
+                """, (row, index) -> row.getInt(1), maxDelayedTasks, count, maxDelayedTasks, count);
+        if (!overLimit.isEmpty()) {
+            throw new IllegalStateException("Existing DELAYED Task counts exceed the configured limit for Buckets " + overLimit);
+        }
+        jdbc.update("UPDATE ast_cluster_config SET max_delayed_tasks=? WHERE id=1", maxDelayedTasks);
     }
 
     public int bucketFor(String id) {

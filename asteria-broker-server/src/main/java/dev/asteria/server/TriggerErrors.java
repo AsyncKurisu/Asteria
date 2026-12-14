@@ -1,5 +1,7 @@
 package dev.asteria.server;
 
+import dev.asteria.broker.task.AdmissionMetrics;
+import dev.asteria.storage.DelayedBacklogFullException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -11,6 +13,20 @@ import java.util.NoSuchElementException;
 @RestControllerAdvice(assignableTypes = {TriggerController.class, WorkerController.class, WorkflowController.class,
         ClusterController.class, TaskController.class})
 public final class TriggerErrors {
+    private final AdmissionMetrics metrics;
+
+    public TriggerErrors(AdmissionMetrics metrics) {
+        this.metrics = metrics;
+    }
+
+    @ExceptionHandler(DelayedBacklogFullException.class)
+    public ResponseEntity<Map<String, Object>> backlogFull(DelayedBacklogFullException failure) {
+        metrics.backlogRequestRejected();
+        return ResponseEntity.status(429).header("Retry-After", "1").body(Map.of(
+                "reason", failure.getReason().name(), "bucketId", failure.getBucketId(),
+                "retryable", true, "message", failure.getMessage()));
+    }
+
     @ExceptionHandler(BrokerRoutingException.class)
     public ResponseEntity<Map<String, Object>> brokerRouting(BrokerRoutingException failure) {
         Map<String, Object> body = new java.util.LinkedHashMap<>();

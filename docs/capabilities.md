@@ -10,7 +10,7 @@
 | Run → Job → Task → TaskAttempt | IMPLEMENTED | 聚合与物理尝试分层 |
 | Worker 注册、心跳、离线、启停 | IMPLEMENTED | WorkerRegistry、WorkerController、Worker runtime |
 | Worker 连接全部 Broker | IMPLEMENTED | 双向 Netty 长连接，协议 v3 共 15 类消息 |
-| Random / RoundRobin / ConsistentHash / Appoint | IMPLEMENTED | worker selection；未引入 EWMA |
+| Random / RoundRobin / ConsistentHash / Appoint | IMPLEMENTED | 保留原选择规则，Random 仍为默认 |
 | Broadcast | IMPLEMENTED | Broker 协调目标，全部 Task 成功才成功 |
 | Workflow/DAG 普通节点、手动/定时触发 | IMPLEMENTED | WorkflowService；不支持广播节点 |
 | executionId / Attempt / attemptNo | IMPLEMENTED | 跨重试稳定身份与独立尝试记录 |
@@ -31,12 +31,15 @@
 | 应用 / Worker / Executor 查询管理 | DEFERRED | 注册和 Worker 启停不等于完整查询面 |
 | 人工 Run / Job Cancel HTTP | DEFERRED | 执行层 Cancel 能力不等于已有该入口 |
 | Schedule 起止时间 | DEFERRED | 管理能力缺口 |
-| Worker 负载、Adaptive / EWMA | DEFERRED | Phase 5；当前选择和容量是静态的 |
-| Admission、持久化 DELAYED、有限积压/REJECT | DEFERRED | Phase 5；不将有界线程池称作集群准入 |
-| Broker/Worker 双层背压 | DEFERRED | Phase 5；无过载稳定性保证 |
+| Worker 指标、Adaptive / EWMA | IMPLEMENTED | P5-M1；Broker 本地快照，配置选择 ADAPTIVE 后生效；测试结果见 validation.md |
+| Broker Attempt 前容量准入 | IMPLEMENTED | P5-M2；默认启用，容量为 Broker 本地快照 |
+| 持久化 DELAYED | IMPLEMENTED | P5-M3；当前 Bucket owner 到期释放，重启和 Failover 保留延期 |
+| 有限积压/REJECT | IMPLEMENTED | P5-M4；分桶硬上限、手动 429、已受理任务显式 DEAD，验收见 validation.md |
+| Broker/Worker 双层背压 | IMPLEMENTED | P5-M5；可信队满拒收保留 Attempt，容量延期有独立硬上限，验收见 validation.md |
+| 高并发治理验收 | IMPLEMENTED | P5-M6 覆盖三类负载、Adaptive 与背压对照、延期跨 Broker 恢复及旧回调隔离，见 [实测结果](validation.md#p5-m6-高并发治理验收) |
 | 性能 Metrics/Tracing 与 Benchmark | DEFERRED | Phase 6；已有 HA 证据工具不等于性能基准 |
 | Task Sharding、复杂 DAG、RBAC、Console、MQ、Outbox | DEFERRED | 不在当前实现范围 |
 
 早期 Fluxion → Asteria 映射、阶段性 TODO 与完整 Phase 1 Capability Checklist 保存在 [历史文档包](archive/phase1-4-documents.zip)。历史状态反映当时里程碑，不能用它覆盖本表或将暂时缺少消费者的能力直接解释为 REMOVED。
 
-本次整理保留十个 Maven 模块、现有源代码/测试、POM 和 V1～V19，没有借文档整理补做 Phase 5/6 运行机制。后续每次仍只实施用户明确指定的一个里程碑。
+当前保留十个 Maven 模块。P5-M1 扩展可选心跳指标及自适应路由，P5-M2 接入容量准入，P5-M3 通过 V20 持久化延期任务，P5-M4 通过 V21 管理分桶积压及拒绝原因，P5-M5 通过 V22 接入 Worker 队满反馈和独立延期预算。

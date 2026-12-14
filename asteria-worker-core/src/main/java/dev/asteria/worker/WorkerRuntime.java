@@ -31,6 +31,8 @@ import java.util.concurrent.TimeUnit;
 
 /** Registers independently with every configured Broker and owns all Worker resources. */
 public final class WorkerRuntime implements AutoCloseable {
+    private static final System.Logger LOG = System.getLogger(WorkerRuntime.class.getName());
+    private static final long CAPACITY_LOG_INTERVAL_SECONDS = 30;
     private final WorkerContext context;
     private final Register registration;
     private final List<BrokerSession> sessions = new ArrayList<>();
@@ -107,6 +109,8 @@ public final class WorkerRuntime implements AutoCloseable {
             sessions.forEach(session -> session.client.start());
             timer.scheduleWithFixedDelay(() -> sessions.forEach(BrokerSession::pulse),
                     0, heartbeatMillis, TimeUnit.MILLISECONDS);
+            timer.scheduleWithFixedDelay(this::logCapacityRejections, CAPACITY_LOG_INTERVAL_SECONDS,
+                    CAPACITY_LOG_INTERVAL_SECONDS, TimeUnit.SECONDS);
         } catch (RuntimeException failure) {
             close();
             throw failure;
@@ -127,6 +131,12 @@ public final class WorkerRuntime implements AutoCloseable {
         taskRunner.close();
         sessions.forEach(session -> session.client.close());
         context.close();
+        logCapacityRejections();
+    }
+
+    private void logCapacityRejections() {
+        LOG.log(System.Logger.Level.INFO, "role=worker worker_id={0} worker_capacity_rejection={1}",
+                registration.getWorkerId(), Long.toString(context.capacityRejectionCount()));
     }
 
     private final class BrokerSession {
@@ -134,6 +144,7 @@ public final class WorkerRuntime implements AutoCloseable {
         private Connection connection;
         private boolean active;
         private boolean pending;
+        private long metricsSequence;
 
         private BrokerSession(InetSocketAddress address, Duration reconnectInterval) {
             client = new RpcClient(address, this::handle, reconnectInterval);
@@ -177,6 +188,7 @@ public final class WorkerRuntime implements AutoCloseable {
                 connection = current;
                 active = false;
                 pending = false;
+                metricsSequence = 0;
                 if (current != null) {
                     current.whenClosed().thenRun(() -> {
                         try {
@@ -196,7 +208,9 @@ public final class WorkerRuntime implements AutoCloseable {
             try {
                 current.request(registering ? MessageType.REGISTER : MessageType.HEARTBEAT,
                         registering ? registration : new Heartbeat(registration.getWorkerId(), capacity.getActiveCount(),
-                                capacity.getQueuedCount(), capacity.getAvailableQueueSlots(), Instant.now()), requestTimeout)
+                                capacity.getQueuedCount(), capacity.getAvailableQueueSlots(), Instant.now(),
+                                metricsSequence < Long.MAX_VALUE ? taskRunner.metricsSnapshot(++metricsSequence) : null),
+                        requestTimeout)
                         .whenComplete((reply, error) -> complete(current, registering, reply, error));
             } catch (RuntimeException failure) {
                 pending = false;

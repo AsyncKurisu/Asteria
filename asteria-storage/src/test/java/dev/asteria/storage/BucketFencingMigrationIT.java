@@ -12,7 +12,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class BucketFencingMigrationIT {
     @Test
-    void upgradesWithoutRewritingExistingOwnershipAndInstallsFreshSchema() {
+    void upgradesFromV15ToV16WithoutRewritingExistingOwnership() {
         String url = System.getenv("ASTERIA_TEST_MYSQL_URL");
         assertNotNull(url, "ASTERIA_TEST_MYSQL_URL required");
         String user = System.getenv("ASTERIA_TEST_MYSQL_USER");
@@ -32,7 +32,7 @@ class BucketFencingMigrationIT {
             JdbcTemplate jdbc = new JdbcTemplate(source);
             jdbc.update("UPDATE ast_buckets SET epoch=7 WHERE id=0");
             var before = jdbc.queryForMap("SELECT * FROM ast_buckets WHERE id=0");
-            Flyway.configure().dataSource(source).load().migrate();
+            Flyway.configure().dataSource(source).target(MigrationVersion.fromVersion("16")).load().migrate();
             assertEquals(before, jdbc.queryForMap("SELECT * FROM ast_buckets WHERE id=0"));
             assertEquals(4, jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.columns "
                     + "WHERE table_schema=DATABASE() AND ((table_name='ast_runs' AND column_name IN "

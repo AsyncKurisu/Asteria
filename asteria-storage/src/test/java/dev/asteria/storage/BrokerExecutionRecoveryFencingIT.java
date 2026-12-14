@@ -428,7 +428,7 @@ class BrokerExecutionRecoveryFencingIT {
     }
 
     private static final class Fixture implements AutoCloseable {
-        private final FailoverTestSchema db = new FailoverTestSchema("19");
+        private final FailoverTestSchema db = new FailoverTestSchema("21");
         private final JdbcBucketStore buckets = new JdbcBucketStore(db.source);
         private final JdbcBucketOwnershipRepository ownership = new JdbcBucketOwnershipRepository(db.source, Duration.ofMinutes(2));
         private final List<BrokerSession> sessions = new ArrayList<>();

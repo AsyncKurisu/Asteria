@@ -227,6 +227,48 @@ class BrokerScopeIT {
     }
 
     @Test
+    void dispatchPagesContinuePastUnchangedCandidatesWithoutCrossingOwnerOrRetryDueTime() {
+        String trigger = trigger("{\"retry\":{\"maxRetry\":1,\"retryIntervalMillis\":1000}}");
+        var tasks = java.util.stream.IntStream.range(0, 3).mapToObj(ignored -> source.createRun(trigger, now))
+                .map(run -> run.getJobs().get(0).getTasks().get(0)).toList();
+        var ready = tasks.stream().map(TaskData::getId).sorted().toList();
+        var readyPage = source.readyTaskCandidates(now, null, 2);
+        assertEquals(ready.subList(0, 2), taskIds(readyPage));
+        assertEquals(ready.subList(2, 3), taskIds(source.readyTaskCandidates(now, ready.get(1), 2)));
+        assertEquals(readyPage.get(0).getScope().getEpoch(), readyPage.get(1).getScope().getEpoch());
+        assertTrue(other.readyTaskCandidates(now, null, 2).isEmpty());
+
+        for (TaskData task : tasks) {
+            String id = task.getId();
+            assertTrue(TaskEvents.assign(source, id, "worker", now));
+            assertTrue(TaskEvents.started(source, id, task.getJobId(), "worker", now));
+            assertTrue(TaskEvents.finish(source, id, task.getJobId(), "worker", false, null, "failed", null, now));
+        }
+        Instant due = now.plusSeconds(1);
+        assertTrue(source.dueRetryTaskCandidates(due.minusMillis(1), due.minusMillis(1), null, null, 2).isEmpty());
+        var retryPage = source.dueRetryTaskCandidates(due, due, null, null, 2);
+        assertEquals(ready.subList(0, 2), taskIds(retryPage));
+
+        Instant later = now.plusMillis(100);
+        TaskData laterTask = source.createRun(trigger, later).getJobs().get(0).getTasks().get(0);
+        assertTrue(TaskEvents.assign(source, laterTask.getId(), "worker", later));
+        assertTrue(TaskEvents.started(source, laterTask.getId(), laterTask.getJobId(), "worker", later));
+        assertTrue(TaskEvents.finish(source, laterTask.getId(), laterTask.getJobId(), "worker", false,
+                null, "failed", null, later));
+        Instant laterDue = later.plusSeconds(1);
+        assertEquals(ready.subList(2, 3), taskIds(source.dueRetryTaskCandidates(laterDue, due, due, ready.get(1), 2)));
+        assertEquals(List.of(laterTask.getId()),
+                taskIds(source.dueRetryTaskCandidates(laterDue, laterDue, due, ready.get(2), 2)));
+        assertTrue(other.dueRetryTaskCandidates(due, due, null, null, 2).isEmpty());
+        assertEquals("RETRY_WAIT", jdbc.queryForObject("SELECT status FROM ast_tasks WHERE id=?",
+                String.class, ready.get(0)));
+    }
+
+    private static List<String> taskIds(List<ScopedTaskCandidate> candidates) {
+        return candidates.stream().map(candidate -> candidate.getTask().getId()).toList();
+    }
+
+    @Test
     void foreignTimeoutCancellationAndDisconnectMaintenanceCannotChangeSourceTask() {
         RunData run = source.createRun(trigger("{\"timeoutMillis\":100}"), now);
         TaskData task = run.getJobs().get(0).getTasks().get(0);
