@@ -30,7 +30,7 @@ class TriggerHttpIT {
         SpringApplication application = new SpringApplication(BrokerApplication.class);
         try (IsolatedDatabase database = new IsolatedDatabase("p4_http_");
              var context = (ServletWebServerApplicationContext) application.run(
-                "--server.port=0", "--logging.level.root=INFO", "--asteria.broker.rpc-port=0",
+                "--server.port=0", "--spring.datasource.hikari.connection-timeout=1000", "--logging.level.root=INFO", "--asteria.broker.rpc-port=0",
                 "--asteria.broker.bucket-renew-interval=1s", "--asteria.broker.id=it-" + UUID.randomUUID(),
                 "--spring.datasource.url=" + database.source().getUrl(), "--spring.datasource.username=" + System.getenv("ASTERIA_TEST_MYSQL_USER"),
                 "--spring.datasource.password=" + System.getenv().getOrDefault("ASTERIA_TEST_MYSQL_PASSWORD", ""))) {
@@ -102,6 +102,30 @@ class TriggerHttpIT {
                         "{\"applicationName\":\"" + app + "\",\"executorName\":\"echo\",\"parameters\":{\"ok\":false}}").statusCode());
                 assertEquals(2, parse(send(client, endpoint + "/publish", "POST", "{}").body()).path("revision").asInt());
                 assertEquals(1, parse(send(client, base + "/runs/" + runId, "GET", null).body()).path("revision").asInt());
+                var keyed = HttpRequest.newBuilder(URI.create(endpoint + "/fire"))
+                        .timeout(Duration.ofSeconds(5)).header("Idempotency-Key", "pool-test")
+                        .POST(HttpRequest.BodyPublishers.noBody()).build();
+                var pool = context.getBean(javax.sql.DataSource.class).unwrap(com.zaxxer.hikari.HikariDataSource.class);
+                var held = new java.util.ArrayList<java.sql.Connection>();
+                try {
+                    // BrokerIdentityLock holds one physical connection for GET_LOCK
+                    // until the broker closes. Occupy every other slot.
+                    for (int i = 1; i < pool.getMaximumPoolSize(); i++) {
+                        held.add(pool.getConnection());
+                    }
+                    assertEquals(pool.getMaximumPoolSize(), pool.getHikariPoolMXBean().getActiveConnections());
+                    assertEquals(0, pool.getHikariPoolMXBean().getIdleConnections());
+                    assertEquals(503, client.send(keyed, HttpResponse.BodyHandlers.ofString()).statusCode());
+                } finally {
+                    for (var connection : held) {
+                        connection.close();
+                    }
+                }
+                var query = HttpRequest.newBuilder(URI.create(base + "/manual-requests"))
+                        .timeout(Duration.ofSeconds(5)).header("Idempotency-Key", "pool-test").GET().build();
+                assertEquals(404, client.send(query, HttpResponse.BodyHandlers.ofString()).statusCode());
+                var retry = client.send(keyed, HttpResponse.BodyHandlers.ofString());
+                assertEquals(202, retry.statusCode(), retry.body());
                 assertEquals(200, send(client, endpoint + "/disable", "POST", "{}").statusCode());
                 assertEquals(409, send(client, endpoint + "/fire", "POST", "{}").statusCode());
                 assertEquals(404, send(client, base + "/runs/missing", "GET", null).statusCode());

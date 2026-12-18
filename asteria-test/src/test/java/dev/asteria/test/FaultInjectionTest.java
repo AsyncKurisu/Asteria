@@ -64,16 +64,20 @@ class FaultInjectionTest {
     @Test
     void workerKillWaitsForLeaseThenRecoversOnAnotherProcess() throws Exception {
         try (ClusterFixture f = new ClusterFixture(true)) {
+            BrokerHaMetrics.installAudits(f.jdbc);
             String run = f.fire(f.trigger(retryGate("kill", false)));
             TaskData first = running(f, run);
             TaskAttempt grant = attempt(f, first, 1);
             var victim = f.worker(first.getWorkerId());
+            long fault = dbNow(f);
             victim.process.destroyForcibly();
             assertTrue(victim.process.waitFor(5, TimeUnit.SECONDS));
+            long confirmed = dbNow(f);
             assertBeforeExpiryNoRetry(f, first, grant);
             RunData completed = f.waitRun(run, "SUCCESS");
             assertNotEquals(first.getWorkerId(), task(completed).getWorkerId());
             assertRecovery(f, first);
+            DeliveryEvidence.worker(f, "worker-kill", first, fault, confirmed);
             FaultMetrics.write(f, "worker-kill");
         }
     }
@@ -102,11 +106,15 @@ class FaultInjectionTest {
     @Test
     void longRealJvmPauseLosesOwnershipAndLateSuccessCannotCompleteRetry() throws Exception {
         try (ClusterFixture f = new ClusterFixture(true)) {
+            BrokerHaMetrics.installAudits(f.jdbc);
             Map<String, Object> config = retryGate("long-pause", true);
             config.put("parameters", Map.of("gate", "long-pause", "gateByAttempt", true, "ignoreInterrupt", true));
             String run = f.fire(f.trigger(config));
             TaskData first = running(f, run);
+            long fault = dbNow(f);
+            long confirmed;
             try (JvmPause pause = f.pause(first.getWorkerId())) {
+                confirmed = dbNow(f);
                 f.await(() -> current(f, first).getCurrentAttemptNo() == 2 && "RUNNING".equals(current(f, first).getStatus()),
                         "Paused JVM must lose Lease before another process executes Attempt 2");
                 assertEquals(AttemptStatus.LOST, attempt(f, first, 1).getStatus());
@@ -118,6 +126,7 @@ class FaultInjectionTest {
             f.release("long-pause:2");
             f.waitRun(run, "SUCCESS");
             assertRecovery(f, first);
+            DeliveryEvidence.worker(f, "worker-pause", first, fault, confirmed);
             FaultMetrics.write(f, "worker-pause-long");
         }
     }
@@ -165,20 +174,27 @@ class FaultInjectionTest {
     @Test
     void droppedTerminalRequestsStopRenewalAndEventuallyRecover() throws Exception {
         try (ClusterFixture f = new ClusterFixture(true)) {
+            BrokerHaMetrics.installAudits(f.jdbc);
             String run = f.fire(f.trigger(retryGate("lost-result", false)));
             TaskData first = running(f, run);
             FrameFaultProxy proxy = f.proxy(first.getWorkerId(), owner(f, run));
             proxy.setDropPredicate(frame -> frame.getType() == MessageType.TASK_SUCCESS
                     && frame.getPayload().path("taskId").asText().equals(first.getId())
                     && frame.getPayload().path("attemptNo").asInt() == 1);
+            long fault = dbNow(f);
             f.release("lost-result");
             f.await(() -> proxy.snapshot().stream().anyMatch(frame -> frame.isDropped()
                     && frame.getType() == MessageType.TASK_SUCCESS), "Actual terminal request is lost");
+            long confirmed = dbNow(f);
             TaskAttempt endedLocally = attempt(f, first, 1);
+            assertBeforeExpiryNoRetry(f, first, endedLocally);
             f.waitRun(run, "SUCCESS");
             assertRecovery(f, first);
             assertEquals(endedLocally.getLeaseRenewSeq(), attempt(f, first, 1).getLeaseRenewSeq(),
                     "Worker completion must stop renewals even while its result is lost");
+            proxy.setDropPredicate(frame -> false);
+            assertStaleDoesNotChangeBusiness(f, run, first);
+            DeliveryEvidence.worker(f, "callback-lost", first, fault, confirmed);
             FaultMetrics.write(f, "lost-result-request");
         }
     }
@@ -303,6 +319,9 @@ class FaultInjectionTest {
                     assertEquals(successful.get(t.getId()), Json.write(history(f, t)));
                 }
             }
+            TaskData other = done.getJobs().get(0).getTasks().stream()
+                    .filter(t -> successful.containsKey(t.getId())).findFirst().orElseThrow();
+            assertDuplicateUnchanged(f, run, other);
             FaultMetrics.write(f, "broadcast-single-target-loss");
         }
     }
@@ -340,6 +359,7 @@ class FaultInjectionTest {
             f.release("dag-fault:1");
             f.release("dag-fault:2");
             f.waitRun(run, "SUCCESS");
+            assertDuplicateUnchanged(f, run, node(f.store.getRun(run), "b"));
             TaskData d = node(f.store.getRun(run), "d");
             String before = businessSnapshot(f, run);
             JsonNode duplicate = f.control(f.worker(d.getWorkerId()), Map.of("command", "duplicate", "taskId", d.getId(),
@@ -347,7 +367,10 @@ class FaultInjectionTest {
             assertEquals("DUPLICATE", duplicate.path("disposition").asText());
             assertEquals(before, businessSnapshot(f, run));
             for (String key : List.of("a", "b", "c", "d")) {
-                assertEquals(1, f.store.getRun(run).getJobs().stream().filter(job -> key.equals(job.getNodeKey())).findFirst().orElseThrow().getTasks().size());
+                var jobs = f.store.getRun(run).getJobs().stream().filter(job -> key.equals(job.getNodeKey())).toList();
+                assertEquals(1, jobs.size());
+                assertEquals(1, jobs.get(0).getTasks().size());
+                DeliveryEvidence.zero(f, "duplicate_dag_successor_release", key, jobs.get(0).getTasks().size() - 1);
             }
             FaultMetrics.write(f, "dag-stale-and-duplicate");
         }
@@ -603,6 +626,16 @@ class FaultInjectionTest {
         return Json.write(tree);
     }
 
+    private static void assertDuplicateUnchanged(ClusterFixture f, String run, TaskData task) throws Exception {
+        String before = Json.write(f.store.getRun(run));
+        String attempts = Json.write(history(f, task));
+        JsonNode reply = f.control(f.worker(task.getWorkerId()), Map.of("command", "duplicate", "taskId", task.getId(),
+                "rpcPort", f.workerPort(task.getWorkerId(), owner(f, run))));
+        assertEquals("DUPLICATE", reply.path("disposition").asText());
+        assertEquals(before, Json.write(f.store.getRun(run)), "Task, Job and Run must stay terminal and unchanged");
+        assertEquals(attempts, Json.write(history(f, task)));
+    }
+
     private static void assertStaleDoesNotChangeBusiness(ClusterFixture f, String run, TaskData old) throws Exception {
         var before = f.snapshot(run, old.getId());
         String oldHistory = Json.write(before.attempts.get(0));
@@ -622,6 +655,8 @@ class FaultInjectionTest {
             ((com.fasterxml.jackson.databind.node.ObjectNode) entry).remove(List.of("leaseExpireAt", "leaseRenewSeq", "updatedTime"));
         }
         assertEquals(beforeHistory, afterHistory, "Stale result cannot mutate any Attempt business facts");
+        DeliveryEvidence.zero(f, "stale_attempt_state_overwrites", old.getId(),
+                beforeHistory.equals(afterHistory) && businessSnapshot(before.run).equals(businessSnapshot(after.run)) ? 0 : 1);
         TaskData beforeTask = before.run.getJobs().stream().flatMap(job -> job.getTasks().stream())
                 .filter(t -> old.getId().equals(t.getId())).findFirst().orElseThrow();
         TaskData afterTask = after.run.getJobs().stream().flatMap(job -> job.getTasks().stream())

@@ -131,6 +131,7 @@ public final class WorkerRegistry implements RpcHandler, AutoCloseable {
         entry.offlinePersisted = false;
         entry.receivedAt = now;
         if (newerCapacity) {
+            entry.adaptiveLoad.heartbeat();
             entry.capacityRequestId = requestId;
             entry.capacityReceivedAtNanos = receivedAtNanos;
             if (entry.capacityRejectedAtNanos != null
@@ -215,10 +216,16 @@ public final class WorkerRegistry implements RpcHandler, AutoCloseable {
                 ? Optional.of(entry.connection) : Optional.empty();
     }
 
-    /** Reports must come from the registered connection bound to the claimed Worker. */
-    public synchronized boolean isBound(Connection connection, String workerId) {
+    /** Captures the same registration generation as the report binding check. */
+    public synchronized Optional<AdaptiveLoad> boundLoad(Connection connection, String workerId) {
         Entry entry = workers.get(workerId);
-        return !closed && entry != null && entry.connection == connection && connection.isOpen();
+        return !closed && entry != null && entry.connection == connection && connection.isOpen()
+                ? Optional.of(entry.adaptiveLoad) : Optional.empty();
+    }
+
+    /** Reports must come from the registered connection bound to the claimed Worker. */
+    public boolean isBound(Connection connection, String workerId) {
+        return boundLoad(connection, workerId).isPresent();
     }
 
     /** Suppresses capacity advice for a live binding until a newer heartbeat after the cooldown. */
@@ -288,6 +295,11 @@ public final class WorkerRegistry implements RpcHandler, AutoCloseable {
         private final WorkerMetrics metrics;
         private final Long capacityReceivedAtNanos;
         private final boolean capacitySuppressed;
+        private final AdaptiveLoad adaptiveLoad;
+
+        public AdaptiveLoad adaptiveLoad() {
+            return adaptiveLoad;
+        }
 
         public RegisteredWorker(
                 WorkerRegistration registration,
@@ -314,12 +326,14 @@ public final class WorkerRegistry implements RpcHandler, AutoCloseable {
                                 int activeCount, int queuedCount, int availableQueueSlots, boolean online,
                                 WorkerMetrics metrics) {
             this(registration, applicationId, receivedAt, activeCount, queuedCount, availableQueueSlots, online,
-                    metrics, null, false);
+                    metrics, null, false, new AdaptiveLoad());
         }
 
         private RegisteredWorker(WorkerRegistration registration, String applicationId, Instant receivedAt,
                                  int activeCount, int queuedCount, int availableQueueSlots, boolean online,
-                                 WorkerMetrics metrics, Long capacityReceivedAtNanos, boolean capacitySuppressed) {
+                                 WorkerMetrics metrics, Long capacityReceivedAtNanos, boolean capacitySuppressed,
+                                 AdaptiveLoad adaptiveLoad) {
+            this.adaptiveLoad = adaptiveLoad;
             this.registration = registration;
             this.applicationId = applicationId;
             this.receivedAt = receivedAt;
@@ -383,6 +397,7 @@ public final class WorkerRegistry implements RpcHandler, AutoCloseable {
         private final Connection connection;
         private final WorkerRegistration registration;
         private final String appId;
+        private final AdaptiveLoad adaptiveLoad = new AdaptiveLoad();
         private long capacityRequestId;
         private Long capacityReceivedAtNanos;
         private Long capacityRejectedAtNanos;
@@ -407,7 +422,7 @@ public final class WorkerRegistry implements RpcHandler, AutoCloseable {
 
         private RegisteredWorker snapshot(boolean online) {
             return new RegisteredWorker(registration, appId, receivedAt, active, queued, available, online, metrics,
-                    capacityReceivedAtNanos, capacityRejectedAtNanos != null);
+                    capacityReceivedAtNanos, capacityRejectedAtNanos != null, adaptiveLoad);
         }
     }
 }

@@ -220,6 +220,27 @@ class JdbcTaskStoreIT {
     }
 
     @Test
+    void offersOnlyCommittedRunsBeforeClaimingTheNextOccurrence() {
+        Instant first = now.plusSeconds(1);
+        Instant second = first.plusSeconds(1);
+        String id = scheduled("FIXED_RATE", null, 1000L, first);
+        assertTrue(store.saveOccurrenceWindow(id, first, List.of(first, second), second.plusSeconds(1),
+                now, scheduleScope(id)));
+        var offers = new java.util.ArrayList<RunData>();
+        var claimed = store.claimDueOccurrences(second, 10, null, run -> {
+            assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager
+                    .isActualTransactionActive());
+            offers.add(run);
+            assertEquals(offers.size(), jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM ast_occurrences WHERE schedule_id=? AND status='TRIGGERED'",
+                    Integer.class, id));
+        });
+        assertEquals(2, offers.size());
+        assertEquals(claimed, offers);
+        assertTrue(store.claimDueOccurrences(second, 10, null, run -> fail("duplicate offer")).isEmpty());
+    }
+
+    @Test
     void duplicateWindowsAreUniqueAndConcurrentScannersCreateOneRun() throws Exception {
         Instant fireTime = now.plusSeconds(1);
         String scheduleId = scheduled("FIXED_RATE", null, 1000L, fireTime);

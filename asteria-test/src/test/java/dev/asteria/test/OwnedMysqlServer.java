@@ -14,7 +14,9 @@ import java.util.concurrent.TimeUnit;
 
 /** A dedicated mysqld child, retained data directory and random loopback port owned by one test. */
 final class OwnedMysqlServer implements AutoCloseable {
-    static final Path EXECUTABLE = Path.of("C:/Program Files/MySQL/MySQL Server 8.0/bin/mysqld.exe");
+    private static final boolean WINDOWS = java.io.File.separatorChar == '\\';
+    static final Path EXECUTABLE = Path.of(System.getProperty("asteria.test.mysqld",
+            WINDOWS ? "C:/Program Files/MySQL/MySQL Server 8.0/bin/mysqld.exe" : "/usr/sbin/mysqld")).toAbsolutePath();
     final Path directory;
     final int port;
     final List<Map<String, Object>> lifecycle = new ArrayList<>();
@@ -31,9 +33,10 @@ final class OwnedMysqlServer implements AutoCloseable {
         if (!Files.isRegularFile(EXECUTABLE)) {
             throw new IllegalStateException("Required owned mysqld executable is unavailable: " + EXECUTABLE);
         }
-        Path root = Path.of("target", "e2e", "owned-mysql").toAbsolutePath().normalize();
+        Path root = (WINDOWS ? Path.of("target", "e2e", "owned-mysql")
+                : Path.of(System.getProperty("java.io.tmpdir"))).toAbsolutePath().normalize();
         Files.createDirectories(root);
-        directory = Files.createTempDirectory(root, "server-").toRealPath();
+        directory = Files.createTempDirectory(root, "asteria-owned-").toRealPath();
         if (!directory.startsWith(root.toRealPath())) {
             throw new IllegalStateException("Owned data directory escaped test root");
         }
@@ -41,9 +44,7 @@ final class OwnedMysqlServer implements AutoCloseable {
         if (port == 3307) {
             throw new IllegalStateException("Existing MySQL test port must never be used");
         }
-        Process initialize = new ProcessBuilder(EXECUTABLE.toString(), "--no-defaults",
-                "--initialize-insecure", "--no-monitor", "--basedir=" + EXECUTABLE.getParent().getParent(),
-                "--datadir=" + directory.resolve("data")).redirectErrorStream(true)
+        Process initialize = serverCommand("--initialize-insecure").redirectErrorStream(true)
                 .redirectOutput(directory.resolve("initialize.log").toFile()).start();
         try {
             if (!initialize.waitFor(60, TimeUnit.SECONDS) || initialize.exitValue() != 0) {
@@ -56,6 +57,16 @@ final class OwnedMysqlServer implements AutoCloseable {
             }
         }
         start();
+    }
+
+    private ProcessBuilder serverCommand(String... options) {
+        List<String> command = new ArrayList<>(List.of(EXECUTABLE.toString(), "--no-defaults",
+                "--basedir=" + EXECUTABLE.getParent().getParent(), "--datadir=" + directory.resolve("data")));
+        if (WINDOWS) {
+            command.add("--no-monitor");
+        }
+        command.addAll(List.of(options));
+        return new ProcessBuilder(command).directory(directory.toFile());
     }
 
     String url() {
@@ -79,11 +90,9 @@ final class OwnedMysqlServer implements AutoCloseable {
         String utc = Instant.now().toString();
         childReady = false;
         try {
-            child = new ProcessBuilder(EXECUTABLE.toString(), "--no-defaults", "--no-monitor",
-                    "--pid-file=" + directory.resolve("server.pid"),
-                    "--basedir=" + EXECUTABLE.getParent().getParent(), "--datadir=" + directory.resolve("data"),
+            child = serverCommand("--pid-file=" + directory.resolve("server.pid"),
                     "--port=" + port, "--bind-address=127.0.0.1", "--mysqlx=0",
-                    "--innodb-buffer-pool-size=64M", "--console")
+                    "--innodb-buffer-pool-size=64M", WINDOWS ? "--console" : "--socket=" + directory.resolve("owned.sock"))
                     .redirectErrorStream(true)
                     .redirectOutput(ProcessBuilder.Redirect.appendTo(directory.resolve("server.log").toFile()))
                     .start();

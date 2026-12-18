@@ -70,7 +70,16 @@ public final class WorkerSelectors {
             case DispatchOptions.ROUND_ROBIN -> selectRoundRobin(applicationName, executorName, sorted);
             case DispatchOptions.CONSISTENT_HASH -> selectConsistentHash(applicationName, executorName,
                     options.getHashKey(), sorted);
-            case DispatchOptions.ADAPTIVE -> adaptive.select(sorted, monotonicTime.getAsLong());
+            case DispatchOptions.ADAPTIVE -> {
+                long now = monotonicTime.getAsLong();
+                if (adaptive.allExpired(sorted, now)) {
+                    var eligible = sorted.stream().filter(RegisteredWorker::isOnline)
+                            .filter(WorkerFilter::hasCapacity).toList();
+                    yield eligible.isEmpty() ? Optional.empty()
+                            : selectRoundRobin(applicationName, executorName, eligible);
+                }
+                yield adaptive.select(sorted, now);
+            }
             default -> Optional.empty();
         };
     }

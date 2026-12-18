@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /** Test-only child process. Its loopback control socket is never part of a Broker or Worker API. */
 public final class WorkerProcess {
     private final String id;
+    private final dev.asteria.common.metrics.Telemetry telemetry;
     private final WorkerContext context;
     private final WorkerRuntime runtime;
     private final Map<String, AtomicInteger> calls = new ConcurrentHashMap<>();
@@ -54,7 +55,8 @@ public final class WorkerProcess {
         if (id.equals("worker-A")) {
             executors.put("only-A", this::execute);
         }
-        context = new WorkerContext(new ExecutorRegistry(executors), maxConcurrency, 1);
+        telemetry = dev.asteria.common.metrics.Telemetry.open(false, id, System::getProperty);
+        context = new WorkerContext(new ExecutorRegistry(executors), maxConcurrency, 1, telemetry);
         runtime = new WorkerRuntime(id, "phase1-e2e", "127.0.0.1", 0,
                 Map.of("region", Set.of(id.equals("worker-A") ? "east" : "west")), context,
                 rpcPorts.stream().map(port -> new InetSocketAddress("127.0.0.1", port)).toList(),
@@ -64,6 +66,13 @@ public final class WorkerProcess {
 
     private void execute(TaskContext task) throws Exception {
         JsonNode parameters = task.getParameters();
+        if (Boolean.getBoolean("asteria.test.observation") && parameters.path("diagnostic").asBoolean()) {
+            int wait = parameters.path("durationMillis").asInt();
+            if (wait > 0) {
+                Thread.sleep(wait);
+            }
+            return;
+        }
         DispatchTask received = receivedDispatch(task);
         // Test-only evidence also exists when the current business call is still blocked.
         observedContexts.computeIfAbsent(task.getTaskId(), ignored -> new ConcurrentHashMap<>())
@@ -306,6 +315,7 @@ public final class WorkerProcess {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             worker.gates.values().forEach(CountDownLatch::countDown);
             worker.runtime.close();
+            worker.telemetry.close();
         }, "e2e-worker-cleanup"));
         worker.runtime.start();
         try (ServerSocket server = new ServerSocket(Integer.parseInt(args[controlIndex]), 8, InetAddress.getLoopbackAddress())) {

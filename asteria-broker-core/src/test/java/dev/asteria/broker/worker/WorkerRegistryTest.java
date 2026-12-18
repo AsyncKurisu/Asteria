@@ -28,6 +28,42 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class WorkerRegistryTest {
     @Test
+    void onlyNewCapacitySnapshotsRetireLocalLoadAndReplacementIsIsolated() throws Exception {
+        try (WorkerRegistry registry = new WorkerRegistry("a", new MemoryStore(), Clock.systemUTC(),
+                Duration.ofSeconds(30), Duration.ofSeconds(1), System::nanoTime);
+             RpcServer server = new RpcServer(new InetSocketAddress("127.0.0.1", 0), registry)) {
+            server.start();
+            try (RpcClient client = client(server); RpcClient replacement = client(server)) {
+                client.start();
+                await(() -> client.connection().isPresent());
+                register(client.connection().orElseThrow());
+                Connection old = registry.connection("w").orElseThrow();
+                registry.handle(old, capacityHeartbeat(4, 0, 0)).toCompletableFuture().get();
+                AdaptiveLoad load = registry.boundLoad(old, "w").orElseThrow();
+                load.begin();
+                load.sending("task", "1");
+                registry.handle(old, capacityHeartbeat(3, 0, 0)).toCompletableFuture().get();
+                registry.handle(old, capacityHeartbeat(4, 0, 0)).toCompletableFuture().get();
+                assertEquals(1, registry.onlineWorkers().get(0).adaptiveLoad().outstanding());
+                registry.handle(old, capacityHeartbeat(5, 0, 0)).toCompletableFuture().get();
+                assertEquals(0, load.outstanding());
+                client.close();
+                await(() -> !old.isOpen());
+                replacement.start();
+                await(() -> replacement.connection().isPresent());
+                register(replacement.connection().orElseThrow());
+                assertTrue(registry.boundLoad(old, "w").isEmpty());
+                AdaptiveLoad next = registry.onlineWorkers().get(0).adaptiveLoad();
+                assertNotSame(load, next);
+                next.begin();
+                next.sending("task", "1");
+                load.finish("task", "1");
+                assertEquals(1, next.outstanding());
+            }
+        }
+    }
+
+    @Test
     void confirmedQueueRejectionWaitsForANewerHeartbeatAfterTheMinimumDelay() throws Exception {
         AtomicLong nanos = new AtomicLong(10);
         try (WorkerRegistry registry = new WorkerRegistry("a", new MemoryStore(), Clock.systemUTC(),

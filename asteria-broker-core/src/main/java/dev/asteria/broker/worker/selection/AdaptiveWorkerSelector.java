@@ -3,7 +3,6 @@ package dev.asteria.broker.worker.selection;
 import dev.asteria.broker.worker.WorkerMetrics;
 import dev.asteria.broker.worker.WorkerRegistry.RegisteredWorker;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -23,38 +22,53 @@ final class AdaptiveWorkerSelector {
         this.randomIndex = Objects.requireNonNull(randomIndex, "randomIndex");
     }
 
+    /** Cold samples still use bounded exploration. Only wholly expired telemetry falls back. */
+    boolean allExpired(List<RegisteredWorker> candidates, long now) {
+        for (RegisteredWorker worker : candidates) {
+            WorkerMetrics metrics = worker.getMetrics();
+            if (metrics == null || now - metrics.getReceivedAtNanos() < settings.metricsMaxAgeNanos()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     Optional<RegisteredWorker> select(List<RegisteredWorker> candidates, long now) {
-        List<RegisteredWorker> cold = new ArrayList<>();
-        List<RegisteredWorker> best = new ArrayList<>();
-        double lowest = Double.POSITIVE_INFINITY;
-        boolean hasWarmCandidate = false;
+        // Reservoir sampling keeps two distinct uniform choices after the final capacity check.
+        RegisteredWorker first = null;
+        RegisteredWorker second = null;
+        RegisteredWorker cold = null;
+        int eligible = 0;
+        int coldCount = 0;
         for (RegisteredWorker worker : candidates) {
             if (!worker.isOnline() || !WorkerFilter.hasCapacity(worker)) {
                 continue;
             }
-            WorkerMetrics metrics = usableMetrics(worker, now);
-            if (metrics == null) {
-                cold.add(worker);
-            } else {
-                hasWarmCandidate = true;
+            if (usableMetrics(worker, now) == null) {
+                coldCount++;
+                if (coldCount == 1 || randomIndex.applyAsInt(coldCount) == 0) {
+                    cold = worker;
+                }
             }
-            double score = score(worker, metrics);
-            if (score < lowest) {
-                lowest = score;
-                best.clear();
-            }
-            if (score == lowest) {
-                best.add(worker);
+            eligible++;
+            int slot = eligible <= 2 ? eligible - 1 : randomIndex.applyAsInt(eligible);
+            if (slot == 0) {
+                first = worker;
+            } else if (slot == 1) {
+                second = worker;
             }
         }
-        if (hasWarmCandidate && !cold.isEmpty() && randomIndex.applyAsInt(EXPLORATION_INTERVAL) == 0) {
-            return Optional.of(pick(cold));
+        if (second == null) {
+            return Optional.ofNullable(first);
         }
-        return best.isEmpty() ? Optional.empty() : Optional.of(pick(best));
-    }
-
-    private RegisteredWorker pick(List<RegisteredWorker> workers) {
-        return workers.size() == 1 ? workers.get(0) : workers.get(randomIndex.applyAsInt(workers.size()));
+        if (coldCount > 0 && coldCount < eligible && randomIndex.applyAsInt(EXPLORATION_INTERVAL) == 0) {
+            return Optional.of(cold);
+        }
+        int order = Double.compare(score(first, now), score(second, now));
+        if (order == 0) {
+            return Optional.of(randomIndex.applyAsInt(2) == 0 ? first : second);
+        }
+        return Optional.of(order < 0 ? first : second);
     }
 
     private WorkerMetrics usableMetrics(RegisteredWorker worker, long now) {
@@ -71,8 +85,16 @@ final class AdaptiveWorkerSelector {
     }
 
     private double score(RegisteredWorker worker, WorkerMetrics metrics) {
-        double utilization = ratio(worker.getActiveCount(), worker.getRegistration().getMaxConcurrency());
-        double queue = ratio(worker.getQueuedCount(), worker.getRegistration().getQueueCapacity());
+        int threads = worker.getRegistration().getMaxConcurrency();
+        int capacity = worker.getRegistration().getQueueCapacity();
+        double active = (double) worker.getActiveCount() + worker.adaptiveLoad().outstanding();
+        double overflow = Math.max(0, active - threads);
+        double utilization = threads == 0 ? 0 : Math.min(1.0, active / threads);
+        double queue = ratio(worker.getQueuedCount(), capacity);
+        if (capacity > 0 && overflow > 0) {
+            // A large physical queue must not hide a burst of additional local work.
+            queue += (1 - queue) * overflow / (threads + overflow);
+        }
         if (metrics == null) {
             return settings.score(utilization, queue, UNKNOWN, UNKNOWN);
         }

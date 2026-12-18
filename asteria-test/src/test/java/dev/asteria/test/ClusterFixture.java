@@ -123,6 +123,13 @@ final class ClusterFixture implements AutoCloseable {
     final Map<String, String> brokerDatabaseUrls = new HashMap<>();
     final boolean captureDatabaseDiagnostics;
     BrokerHaMetrics haMetrics;
+    private final String observationMode;
+    final Map<String, Integer> scrapePorts = new HashMap<>();
+
+    static ClusterFixture metrics(String mode) throws Exception {
+        return new ClusterFixture(false, 3000, 3000, Duration.ofSeconds(30), 1, false, 64, null, null,
+                true, 2, null, 4096, null, mode);
+    }
 
     /** Explicit test source override; observer connections always use its direct endpoint. */
     static final class DatabaseOptions {
@@ -138,10 +145,17 @@ final class ClusterFixture implements AutoCloseable {
             this.proxiedBrokers = java.util.Set.copyOf(proxiedBrokers);
         }
 
+        // Each JUnit class worker needs a distinct server because GET_LOCK spans schemas.
+        private static final java.util.concurrent.atomic.AtomicInteger NEXT = new java.util.concurrent.atomic.AtomicInteger();
+        private static final ThreadLocal<Integer> SLOT = ThreadLocal.withInitial(NEXT::incrementAndGet);
+
         static DatabaseOptions environment(java.util.Set<String> proxiedBrokers) {
-            return new DatabaseOptions(System.getenv("ASTERIA_TEST_MYSQL_URL"),
-                    System.getenv("ASTERIA_TEST_MYSQL_USER"),
-                    System.getenv().getOrDefault("ASTERIA_TEST_MYSQL_PASSWORD", ""), proxiedBrokers);
+            String prefix = "ASTERIA_TEST_MYSQL_";
+            if (Boolean.getBoolean("asteria.test.isolateClassWorkers")) {
+                prefix += SLOT.get() + "_";
+            }
+            return new DatabaseOptions(System.getenv(prefix + "URL"), System.getenv(prefix + "USER"),
+                    System.getenv().getOrDefault(prefix + "PASSWORD", ""), proxiedBrokers);
         }
     }
 
@@ -298,6 +312,17 @@ final class ClusterFixture implements AutoCloseable {
                            int bucketRenewBatchSize, RebalanceSettings rebalance, DatabaseOptions database,
                            boolean admissionEnabled, int workerConcurrency, Duration capacityDelay,
                            Integer maxDelayedTasks, Integer maxDelayCount) throws Exception {
+        this(faults, workerRequestTimeoutMillis, brokerRequestTimeoutMillis, executionLease, brokerCount, failover,
+                bucketRenewBatchSize, rebalance, database, admissionEnabled, workerConcurrency, capacityDelay,
+                maxDelayedTasks, maxDelayCount, null);
+    }
+
+    private ClusterFixture(boolean faults, long workerRequestTimeoutMillis, long brokerRequestTimeoutMillis,
+                           Duration executionLease, int brokerCount, boolean failover,
+                           int bucketRenewBatchSize, RebalanceSettings rebalance, DatabaseOptions database,
+                           boolean admissionEnabled, int workerConcurrency, Duration capacityDelay,
+                           Integer maxDelayedTasks, Integer maxDelayCount, String observationMode) throws Exception {
+        this.observationMode = observationMode;
         this.faults = faults;
         this.captureDatabaseDiagnostics = database != null;
         this.admissionEnabled = admissionEnabled;
@@ -310,16 +335,18 @@ final class ClusterFixture implements AutoCloseable {
         this.failover = failover;
         assertTrue(bucketRenewBatchSize > 0);
         this.bucketRenewBatchSize = bucketRenewBatchSize;
-        assertTrue(brokerCount == 2 || brokerCount == 3 || rebalance != null && brokerCount == 4);
+        assertTrue(observationMode != null && brokerCount == 1 || brokerCount == 2
+                || brokerCount == 3 || rebalance != null && brokerCount == 4);
         assertTrue(workerRequestTimeoutMillis > 0);
         this.workerRequestTimeoutMillis = workerRequestTimeoutMillis;
         assertTrue(brokerRequestTimeoutMillis > 0);
         this.brokerRequestTimeoutMillis = brokerRequestTimeoutMillis;
         this.executionLease = java.util.Objects.requireNonNull(executionLease);
         assertTrue(executionLease.toMillis() > 0);
-        String configured = database == null ? System.getenv("ASTERIA_TEST_MYSQL_URL") : database.url;
-        user = database == null ? System.getenv("ASTERIA_TEST_MYSQL_USER") : database.user;
-        password = database == null ? System.getenv().getOrDefault("ASTERIA_TEST_MYSQL_PASSWORD", "") : database.password;
+        DatabaseOptions sourceOptions = database == null ? DatabaseOptions.environment(java.util.Set.of()) : database;
+        String configured = sourceOptions.url;
+        user = sourceOptions.user;
+        password = sourceOptions.password;
         assertNotNull(configured, "e2e requires ASTERIA_TEST_MYSQL_URL");
         assertFalse(configured.isBlank(), "e2e requires a nonblank MySQL URL");
         assertNotNull(user, "e2e requires ASTERIA_TEST_MYSQL_USER");
@@ -355,9 +382,20 @@ final class ClusterFixture implements AutoCloseable {
                 }
             }
             a = launchBroker("A", reservedEndpoints.get("A")[0], reservedEndpoints.get("A")[1]);
-            b = launchBroker("B", reservedEndpoints.get("B")[0], reservedEndpoints.get("B")[1]);
-            ready(a);
-            ready(b);
+            // Fault datasources deliberately use short socket timeouts. Finish initial Flyway DDL
+            // before the second connection waits on its migration lock, prior to fault injection.
+            if (database != null) {
+                ready(a);
+            }
+            if (brokerCount > 1) {
+                b = launchBroker("B", reservedEndpoints.get("B")[0], reservedEndpoints.get("B")[1]);
+            }
+            if (database == null) {
+                ready(a);
+            }
+            if (brokerCount > 1) {
+                ready(b);
+            }
             if (brokerCount == 3) {
                 c = launchBroker("C", reservedEndpoints.get("C")[0], reservedEndpoints.get("C")[1]);
                 ready(c);
@@ -537,6 +575,16 @@ final class ClusterFixture implements AutoCloseable {
         if (rebalance != null) {
             command.addAll(List.of("-Xms32m", "-Xmx192m", "-XX:ActiveProcessorCount=2"));
         }
+        if (observationMode != null) {
+            int scrapePort = port();
+            scrapePorts.put(id, scrapePort);
+            command.addAll(List.of("-Xms128m", "-Xmx256m", "-XX:ActiveProcessorCount=2", "-XX:+UseSerialGC",
+                    "-Dasteria.metrics.port=" + scrapePort,
+                    "-Dasteria.metrics.enabled=" + !"off".equals(observationMode),
+                    "-Dasteria.observability.structured-logging-enabled=" + List.of("logs", "trace").contains(observationMode),
+                    "-Dasteria.observability.task-log-sample-rate=" + ("trace".equals(observationMode) ? "1" : "0.01"),
+                    "-Dlogging.level.dev.asteria.events=INFO", "-Dasteria.test.observation=true"));
+        }
         int debugPort = faults ? port() : 0;
         if (debugPort != 0) {
             command.add("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:" + debugPort);
@@ -615,8 +663,9 @@ final class ClusterFixture implements AutoCloseable {
         List<Map<String, Object>> dumps = new ArrayList<>();
         snapshot.put("threadObservations", dumps);
         try {
-            Path expectedJava = Path.of(System.getProperty("java.home"), "bin", "java.exe");
-            Path jcmd = expectedJava.resolveSibling("jcmd.exe");
+            String suffix = java.io.File.separatorChar == '\\' ? ".exe" : "";
+            Path expectedJava = Path.of(System.getProperty("java.home"), "bin", "java" + suffix);
+            Path jcmd = expectedJava.resolveSibling("jcmd" + suffix);
             for (int index = 0; index < 2; index++) {
                 if (index > 0) {
                     long intervalStarted = System.nanoTime();
@@ -642,7 +691,7 @@ final class ClusterFixture implements AutoCloseable {
                             && Files.isSameFile(Path.of(command), expectedJava);
                     observation.put("ownedIdentityVerified", owned);
                     if (!owned || !Files.isRegularFile(jcmd)) {
-                        observation.put("skipped", !owned ? "live owned identity not proven" : "jcmd.exe unavailable");
+                        observation.put("skipped", !owned ? "live owned identity not proven" : "jcmd unavailable");
                         continue;
                     }
                     Path dump = evidence.getParent().resolve("startup-" + broker.id + "-"
@@ -921,6 +970,9 @@ final class ClusterFixture implements AutoCloseable {
     List<String> brokerIds() {
         if (rebalance != null) {
             return List.of("A", "B", "C", "D");
+        }
+        if (brokerCount == 1) {
+            return List.of("A");
         }
         return brokerCount == 3 ? List.of("A", "B", "C") : List.of("A", "B");
     }

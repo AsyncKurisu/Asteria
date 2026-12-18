@@ -8,9 +8,21 @@ public final class AdmissionSettings {
     private final double maxRunningUtilization;
     private final double maxQueueUtilization;
     private final long capacityMaxAgeNanos;
+    private final boolean prefetchEnabled;
+    private final int targetQueuedTasks;
 
     public AdmissionSettings(boolean enabled, double maxRunningUtilization, double maxQueueUtilization,
                              Duration capacityMaxAge) {
+        this(enabled, maxRunningUtilization, maxQueueUtilization, capacityMaxAge, false, 1);
+    }
+
+    public AdmissionSettings(boolean enabled, double maxRunningUtilization, double maxQueueUtilization,
+                             Duration capacityMaxAge, boolean prefetchEnabled, int targetQueuedTasks) {
+        if (targetQueuedTasks < 1) {
+            throw new IllegalArgumentException("target-queued-tasks must be positive");
+        }
+        this.prefetchEnabled = enabled && prefetchEnabled;
+        this.targetQueuedTasks = targetQueuedTasks;
         this.enabled = enabled;
         this.maxRunningUtilization = utilization(maxRunningUtilization, "max-running-utilization");
         this.maxQueueUtilization = utilization(maxQueueUtilization, "max-queue-utilization");
@@ -30,6 +42,14 @@ public final class AdmissionSettings {
 
     public boolean isEnabled() {
         return enabled;
+    }
+
+    public boolean isPrefetchEnabled() {
+        return prefetchEnabled;
+    }
+
+    public int targetQueuedTasks() {
+        return targetQueuedTasks;
     }
 
     double maxRunningUtilization() {

@@ -34,6 +34,18 @@ class AdmissionSchedulerPropertiesTest {
     }
 
     @Test
+    void prefetchIsOptInAndRequiresAdmissionAndAPositiveQueueTarget() {
+        assertFalse(bind(Map.of()).settings().isPrefetchEnabled());
+        assertEquals(1, bind(Map.of()).settings().targetQueuedTasks());
+        var custom = bind(Map.of(PREFIX + ".prefetch-enabled", "true", PREFIX + ".target-queued-tasks", "2"));
+        assertTrue(custom.settings().isPrefetchEnabled());
+        assertEquals(2, custom.settings().targetQueuedTasks());
+        assertFalse(bind(Map.of(PREFIX + ".enabled", "false", PREFIX + ".prefetch-enabled", "true"))
+                .settings().isPrefetchEnabled());
+        assertThrows(RuntimeException.class, () -> bind(Map.of(PREFIX + ".target-queued-tasks", "0")));
+    }
+
+    @Test
     void rejectsInvalidThresholdsAndCapacityAgeAtBinding() {
         for (String value : new String[]{"0", "-0.1", "1.01", "NaN", "Infinity"}) {
             assertThrows(RuntimeException.class, () -> bind(Map.of(PREFIX + ".max-running-utilization", value)));

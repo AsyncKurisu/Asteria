@@ -49,6 +49,8 @@ class WorkerAutoConfigurationTest {
             })) {
                 server.start();
                 try (AnnotationConfigApplicationContext context = configured(server.address().getPort())) {
+                    context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("metrics",
+                            Map.of("asteria.metrics.enabled", "true", "asteria.metrics.port", "0")));
                     context.registerBean("orders", TaskExecutor.class, () -> proxy);
                     context.refresh();
                     ExecutorRegistry registry = context.getBean(ExecutorRegistry.class);
@@ -56,6 +58,11 @@ class WorkerAutoConfigurationTest {
                     registry.find("orders").orElseThrow().execute(new TaskContext("task", "job", java.util.UUID.randomUUID().toString(), 1, null));
                     assertEquals(1, calls.get());
                     assertEquals(2, context.getBean(WorkerContext.class).getQueueCapacity());
+                    int port = context.getBean(dev.asteria.common.metrics.Telemetry.class).port();
+                    try (var stream = java.net.URI.create("http://127.0.0.1:" + port + "/metrics").toURL().openStream()) {
+                        assertTrue(new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
+                                .contains("asteria_worker_queue_capacity{role=\"worker\"} 2.0"));
+                    }
                     WorkerRuntime runtime = context.getBean(WorkerRuntime.class);
                     long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
                     while (runtime.registeredBrokerCount() != 1 && System.nanoTime() < deadline) {

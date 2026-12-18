@@ -79,13 +79,28 @@ public final class TriggerController {
     }
 
     @PostMapping("/triggers/{id}/fire")
-    public ResponseEntity<RunData> fire(@PathVariable("id") String id) {
+    public ResponseEntity<RunData> fire(@PathVariable("id") String id,
+                                        @RequestHeader(value = "Idempotency-Key", required = false) String key,
+                                        jakarta.servlet.http.HttpServletRequest request) {
+        if (key != null && (request.getContentLengthLong() > 0 || request.getHeader("Transfer-Encoding") != null
+                || request.getQueryString() != null)) {
+            throw new IllegalArgumentException("Keyed fire accepts only the trigger path and no payload");
+        }
         try {
-            RunData run = triggers.fire(id);
+            RunData run = triggers.fire(id, key);
             return ResponseEntity.accepted().location(URI.create("/api/v1/runs/" + run.getId())).body(run);
         } catch (dev.asteria.storage.BrokerFencedException fenced) {
             throw guard.ownershipException(buckets.bucketFor(id));
         }
+    }
+
+    @GetMapping("/manual-requests")
+    public RunData accepted(@RequestHeader("Idempotency-Key") String key) {
+        RunData run = store.acceptedRun(key);
+        if (run == null) {
+            throw new java.util.NoSuchElementException("No committed Run visible for this key");
+        }
+        return run;
     }
 
     @GetMapping("/runs/{id}")

@@ -963,8 +963,9 @@ class BrokerRebalanceE2ETest {
             f.evidence("target restart before balanced-layout await", Map.of("oldIntent", intent,
                     "newInstance", newInstance, "cancelledTransfer", transfer,
                     "grant", f.buckets.getBucket(before.getId())));
-            f.await(() -> histogram(f).equals(Map.of("A", 22L, "B", 21L, "C", 21L)),
-                    Duration.ofSeconds(70), "Replanned current target must eventually reach a balanced layout");
+            // A broker-id histogram can include both the dead and the restarted C.
+            // Require 64 current, live grants and no pending intent before asserting convergence.
+            balanced(f, Map.of("A", 22L, "B", 21L, "C", 21L));
             assertEquals("CANCELLED", f.buckets.getTransfer(transfer).getStatus());
             assertEquals(0, count(f, "SELECT COUNT(*) FROM ast_buckets WHERE owner_broker_id='C' AND owner_instance_id=?", oldTargetInstance));
             assertEquals(0, count(f, "SELECT COUNT(*) FROM ast_bucket_transfers WHERE id=? AND status='COMPLETED'", transfer));

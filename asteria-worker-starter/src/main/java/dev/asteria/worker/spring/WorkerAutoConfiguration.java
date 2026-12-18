@@ -1,5 +1,6 @@
 package dev.asteria.worker.spring;
 
+import dev.asteria.common.metrics.Telemetry;
 import dev.asteria.worker.ExecutorRegistry;
 import dev.asteria.worker.TaskExecutor;
 import dev.asteria.worker.WorkerContext;
@@ -57,8 +58,13 @@ public class WorkerAutoConfiguration {
     }
 
     @Bean(destroyMethod = "close")
-    WorkerContext workerContext(ExecutorRegistry executors, WorkerProperties properties) {
-        return new WorkerContext(executors, properties.getMaxConcurrency(), properties.getQueueCapacity());
+    Telemetry workerTelemetry(WorkerProperties properties, Environment environment) {
+        return Telemetry.open(false, properties.getWorkerId(), environment::getProperty);
+    }
+
+    @Bean(destroyMethod = "close")
+    WorkerContext workerContext(ExecutorRegistry executors, WorkerProperties properties, Telemetry workerTelemetry) {
+        return new WorkerContext(executors, properties.getMaxConcurrency(), properties.getQueueCapacity(), workerTelemetry);
     }
 
     @Bean(destroyMethod = "close")

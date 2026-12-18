@@ -197,6 +197,8 @@ class BrokerFailoverE2ETest {
                     assertEquals(history, history(f, run, task.getId()));
                     return dbNow(f) >= until;
                 }, Duration.ofSeconds(15), "Resumed stale owner must not fail back");
+                DeliveryEvidence.zero(f, "stale_broker_state_overwrites", task.getId(),
+                        history.equals(history(f, run, task.getId())) ? 0 : 1);
             }
             f.release("late-owner");
         }

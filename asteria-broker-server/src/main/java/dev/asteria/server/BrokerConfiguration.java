@@ -1,6 +1,7 @@
 package dev.asteria.server;
 
 import dev.asteria.broker.task.TaskService;
+import dev.asteria.common.metrics.Telemetry;
 import dev.asteria.broker.task.RecoveryScanner;
 import dev.asteria.broker.trigger.TriggerService;
 import dev.asteria.broker.trigger.ScheduleService;
@@ -67,6 +68,11 @@ public class BrokerConfiguration {
         }
     }
 
+    @Bean(destroyMethod = "close")
+    Telemetry brokerTelemetry(BrokerProperties properties, org.springframework.core.env.Environment environment) {
+        return Telemetry.open(true, properties.getId(), environment::getProperty);
+    }
+
     @Bean
     Clock brokerClock() {
         return Clock.systemUTC();
@@ -87,8 +93,8 @@ public class BrokerConfiguration {
     @Bean
     @DependsOnDatabaseInitialization
     JdbcBucketStore bucketStore(DataSource source, BrokerProperties properties,
-                                dev.asteria.storage.RebalanceMigrationPolicy policy) {
-        return new JdbcBucketStore(source, properties.getBucketLeaseDuration(), policy);
+                                dev.asteria.storage.RebalanceMigrationPolicy policy, Telemetry brokerTelemetry) {
+        return new JdbcBucketStore(source, properties.getBucketLeaseDuration(), policy, brokerTelemetry);
     }
 
     @Bean
@@ -132,15 +138,18 @@ public class BrokerConfiguration {
 
     @Bean(destroyMethod = "close")
     BucketLeaseManager bucketLeaseManager(JdbcBucketOwnershipRepository ownership, BrokerSession session,
-                                         BrokerProperties properties) {
-        return new BucketLeaseManager(ownership,
+                                         BrokerProperties properties, Telemetry brokerTelemetry) {
+        BucketLeaseManager manager = new BucketLeaseManager(ownership,
                 session, properties.getBucketRenewInterval(), properties.getBucketRenewBatchSize());
+        brokerTelemetry.gauge("owned.bucket.count", manager::observedOwnedBuckets);
+        return manager;
     }
 
     @Bean
-    JdbcBucketOwnershipRepository bucketOwnershipRepository(DataSource source, BrokerProperties properties) {
+    JdbcBucketOwnershipRepository bucketOwnershipRepository(DataSource source, BrokerProperties properties,
+                                                               Telemetry brokerTelemetry) {
         return new JdbcBucketOwnershipRepository(source, properties.getBucketLeaseDuration(),
-                properties.getBucketRenewInterval());
+                properties.getBucketRenewInterval(), brokerTelemetry);
     }
 
     @Bean(destroyMethod = "close")
@@ -152,9 +161,26 @@ public class BrokerConfiguration {
 
     @Bean
     JdbcTaskStore taskStore(DataSource source, BrokerProperties properties, BrokerSession session,
-                            BucketLeaseManager authorization, AdmissionSchedulerProperties admission) {
+                            BucketLeaseManager authorization, AdmissionSchedulerProperties admission,
+                            Telemetry brokerTelemetry) {
+        if (brokerTelemetry.experiment() != null && source instanceof com.zaxxer.hikari.HikariDataSource pool) {
+            var acquired = new java.util.concurrent.atomic.LongAdder();
+            var count = new java.util.concurrent.atomic.LongAdder();
+            pool.setMetricsTrackerFactory((name, stats) -> new com.zaxxer.hikari.metrics.IMetricsTracker() {
+                @Override
+                public void recordConnectionAcquiredNanos(long elapsed) {
+                    acquired.add(elapsed);
+                    count.increment();
+                }
+            });
+            brokerTelemetry.gauge("pool.acquire.nanos", acquired::sum);
+            brokerTelemetry.gauge("pool.acquisitions", count::sum);
+            brokerTelemetry.gauge("pool.active", () -> pool.getHikariPoolMXBean().getActiveConnections());
+            brokerTelemetry.gauge("pool.idle", () -> pool.getHikariPoolMXBean().getIdleConnections());
+            brokerTelemetry.gauge("pool.waiting", () -> pool.getHikariPoolMXBean().getThreadsAwaitingConnection());
+        }
         return new JdbcTaskStore(source, session, authorization, properties.getLeaseDuration(),
-                admission.settings().isEnabled(), admission.getMaxDelayCount());
+                admission.settings().isEnabled(), admission.getMaxDelayCount(), brokerTelemetry);
     }
 
     @Bean(destroyMethod = "close")

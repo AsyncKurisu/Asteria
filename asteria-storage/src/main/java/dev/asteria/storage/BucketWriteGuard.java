@@ -1,5 +1,6 @@
 package dev.asteria.storage;
 
+import dev.asteria.common.metrics.Telemetry;
 import java.util.List;
 import java.util.Objects;
 import javax.sql.DataSource;
@@ -13,8 +14,14 @@ public final class BucketWriteGuard {
     private final BrokerSession session;
     private final BucketAuthorization authorization;
     private final JdbcTemplate jdbc;
+    private final Telemetry telemetry;
 
     public BucketWriteGuard(DataSource source, BrokerSession session, BucketAuthorization authorization) {
+        this(source, session, authorization, Telemetry.OFF);
+    }
+
+    BucketWriteGuard(DataSource source, BrokerSession session, BucketAuthorization authorization, Telemetry telemetry) {
+        this.telemetry = telemetry;
         this.source = Objects.requireNonNull(source, "source");
         this.session = Objects.requireNonNull(session, "session");
         this.authorization = Objects.requireNonNull(authorization, "authorization");
@@ -66,7 +73,12 @@ public final class BucketWriteGuard {
     }
 
     public void lock(BucketWriteScope scope, boolean activeRequired) {
-        requireSession();
+        try {
+            requireSession();
+        } catch (BrokerFencedException fenced) {
+            rejected(scope);
+            throw fenced;
+        }
         checkLocal(scope);
         List<Integer> rows = jdbc.query("SELECT id FROM ast_buckets WHERE id=? FOR UPDATE",
                 (row, index) -> row.getInt(1), scope.getBucketId());
@@ -79,13 +91,19 @@ public final class BucketWriteGuard {
     public void beforeCommit(BucketWriteScope scope, boolean activeRequired) {
         requireTransaction();
         checkLocal(scope);
-        finishSession();
+        try {
+            finishSession();
+        } catch (BrokerFencedException fenced) {
+            rejected(scope);
+            throw fenced;
+        }
         checkGrant(scope, activeRequired);
     }
 
     private void checkLocal(BucketWriteScope scope) {
         if (scope == null || !session.getBrokerId().equals(scope.getBrokerId())
                 || !session.getInstanceId().equals(scope.getInstanceId()) || !authorization.isCurrent(scope)) {
+            rejected(scope);
             throw new BrokerFencedException("Bucket grant is no longer current locally");
         }
     }
@@ -96,7 +114,15 @@ public final class BucketWriteGuard {
                 + "AND owner_instance_id=? AND epoch=? AND state IN (" + states + ") AND lease_expire_at_ms>" + NOW,
                 Integer.class, scope.getBucketId(), scope.getBrokerId(), scope.getInstanceId(), scope.getEpoch());
         if (count == null || count != 1 || !authorization.isCurrent(scope) || !session.isValid()) {
+            rejected(scope);
             throw new BrokerFencedException("Bucket grant expired or changed");
+        }
+    }
+
+    private void rejected(BucketWriteScope scope) {
+        if (scope != null && telemetry != Telemetry.OFF) {
+            telemetry.increment(Telemetry.Count.STALE_BROKER_WRITE_REJECTED);
+            telemetry.event("broker_write_fenced", "bucketId", scope.getBucketId(), "bucketEpoch", scope.getEpoch());
         }
     }
 

@@ -2,6 +2,7 @@ package dev.asteria.storage;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.asteria.common.json.Json;
+import dev.asteria.common.metrics.Telemetry;
 import dev.asteria.storage.retry.RetryPolicy;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -32,6 +33,7 @@ public final class JdbcTaskStore {
     private final java.util.function.DoubleSupplier jitter;
     private final Duration leaseDuration;
     private final boolean admissionEnabled;
+    private TaskObservations observations = new TaskObservations(Telemetry.OFF);
     private BucketWriteGuard guard;
     private BucketAuthorization authorization;
     private BrokerSession session;
@@ -113,6 +115,17 @@ public final class JdbcTaskStore {
         this.session = session;
         this.authorization = Objects.requireNonNull(authorization, "Bucket authorization required");
         this.guard = new BucketWriteGuard(source, session, authorization);
+    }
+
+    public JdbcTaskStore(DataSource source, BrokerSession session, BucketAuthorization authorization,
+                         Duration leaseDuration, boolean admissionEnabled, int maxDelayCount, Telemetry telemetry) {
+        this(source, session, authorization, leaseDuration, admissionEnabled, maxDelayCount);
+        observations = new TaskObservations(telemetry);
+        guard = new BucketWriteGuard(source, session, authorization, telemetry);
+    }
+
+    public TaskObservations observations() {
+        return observations;
     }
 
     private BucketWriteGuard writeGuard() {
@@ -300,6 +313,28 @@ public final class JdbcTaskStore {
 
     /** Resolves an optional broadcast target snapshot from the locked published revision. */
     public RunData createRun(String triggerId, Instant now, Function<String, List<String>> targetResolver) {
+        return createRun(triggerId, now, targetResolver, null);
+    }
+
+    /** A replay never authorizes a write or another dispatch. Read only committed mappings. */
+    public RunData acceptedRun(String requestKey) {
+        validateRequestKey(requestKey);
+        List<String> ids = jdbc.queryForList("SELECT run_id FROM ast_manual_requests WHERE request_key=?",
+                String.class, requestKey);
+        return ids.isEmpty() ? null : getRun(ids.get(0));
+    }
+
+    private static void validateRequestKey(String key) {
+        if (key == null || !key.matches("[A-Za-z0-9._:-]{1,128}")) {
+            throw new IllegalArgumentException("Invalid Idempotency-Key");
+        }
+    }
+
+    public RunData createRun(String triggerId, Instant now, Function<String, List<String>> targetResolver,
+                             String requestKey) {
+        if (requestKey != null) {
+            validateRequestKey(requestKey);
+        }
         trigger(triggerId, false);
         BucketWriteScope scope = writeGuard().requireScope(buckets.bucketFor(triggerId), true);
         return transaction.execute(status -> {
@@ -316,6 +351,12 @@ public final class JdbcTaskStore {
             String configuration = publishedConfiguration(triggerId, trigger.getPublishedRevision());
             List<String> targets = targetResolver == null ? null : targetResolver.apply(configuration);
             RunData run = createRunRecords(triggerId, trigger.getPublishedRevision(), null, now, targets, scope);
+            if (requestKey != null) {
+                // A concurrent loser rolls back the entire graph before reading the winner.
+                jdbc.update("INSERT INTO ast_manual_requests(request_key,run_id) VALUES (?,?)",
+                        requestKey, run.getId());
+            }
+            observations.accepted(run, null);
             writeGuard().beforeCommit(scope, true);
             return run;
         });
@@ -381,6 +422,14 @@ public final class JdbcTaskStore {
     /** Claims due occurrences and resolves broadcast targets before creating their Tasks in the same transaction. */
     public List<RunData> claimDueOccurrences(Instant now, int limit,
                                              Function<String, List<String>> targetResolver) {
+        return claimDueOccurrences(now, limit, targetResolver, run -> { });
+    }
+
+    /** Offer each committed Run immediately. The normal READY scan repairs interrupted offers. */
+    public List<RunData> claimDueOccurrences(Instant now, int limit,
+                                             Function<String, List<String>> targetResolver,
+                                             java.util.function.Consumer<RunData> onClaimed) {
+        Objects.requireNonNull(onClaimed);
         if (limit < 1) {
             throw new IllegalArgumentException("Positive claim limit required");
         }
@@ -401,13 +450,15 @@ public final class JdbcTaskStore {
                 now.toEpochMilli(), brokerId, session.getInstanceId(), limit);
         List<RunData> runs = new java.util.ArrayList<>();
         for (OccurrenceCandidate candidate : due) {
+            RunData run;
             try {
-                RunData run = claimOccurrence(candidate.id, now, targetResolver, candidate.scope);
-                if (run != null) {
-                    runs.add(run);
-                }
+                run = claimOccurrence(candidate.id, now, targetResolver, candidate.scope);
             } catch (BrokerFencedException | BrokerRetiringException fenced) {
-                // A candidate may lose authorization after the scan.
+                continue;
+            }
+            if (run != null) {
+                runs.add(run);
+                onClaimed.accept(run);
             }
         }
         return runs;
@@ -437,9 +488,9 @@ public final class JdbcTaskStore {
             TriggerData trigger = trigger(links.get(0)[0], true);
             List<Integer> revisions = jdbc.query("SELECT revision FROM ast_schedules WHERE id=? AND enabled=TRUE FOR UPDATE",
                     (rs, row) -> rs.getInt(1), links.get(0)[1]);
-            List<String> occurrences = jdbc.query("SELECT id FROM ast_occurrences WHERE id=? AND schedule_id=? "
+            List<Long> occurrences = jdbc.query("SELECT fire_time_ms FROM ast_occurrences WHERE id=? AND schedule_id=? "
                             + "AND bucket_id=? AND status='WAITING' AND fire_time_ms<=? FOR UPDATE",
-                    (rs, row) -> rs.getString(1), occurrenceId, links.get(0)[1], scope.getBucketId(), now.toEpochMilli());
+                    (rs, row) -> rs.getLong(1), occurrenceId, links.get(0)[1], scope.getBucketId(), now.toEpochMilli());
             if (!trigger.isEnabled() || revisions.isEmpty() || occurrences.isEmpty()
                     || !Objects.equals(trigger.getPublishedRevision(), revisions.get(0))) {
                 return null;
@@ -454,6 +505,7 @@ public final class JdbcTaskStore {
                 throw new org.springframework.dao.OptimisticLockingFailureException("Occurrence changed before claim: " + occurrenceId);
             }
             RunData run = createRunRecords(context.triggerId, context.revision, occurrenceId, now, targets, scope);
+            observations.accepted(run, occurrences.get(0));
             int confirmed = jdbc.update("UPDATE ast_occurrences SET status='TRIGGERED' "
                             + "WHERE id=? AND status='CLAIMED' AND claim_epoch=?",
                     occurrenceId, scope.getEpoch());
@@ -477,6 +529,11 @@ public final class JdbcTaskStore {
 
     /** Applies one identity-bearing lifecycle fact atomically with Task/Attempt and Run aggregation. */
     public TaskTransitionResult applyTaskEvent(TaskEvent event) {
+        return applyTaskEvent(event, null);
+    }
+
+    /** Optional Worker observation is never used for state transitions or grant checks. */
+    public TaskTransitionResult applyTaskEvent(TaskEvent event, Instant workerFinished) {
         Objects.requireNonNull(event, "Task event required");
         try {
             return transaction.execute(status -> {
@@ -486,7 +543,8 @@ public final class JdbcTaskStore {
                 writeGuard().requireRootAdmission();
             }
             writeGuard().lock(scope, manual);
-            TaskData previous = lockScopedTask(event.getTaskId(), scope, manual);
+            LockedTask locked = lockScopedTask(event.getTaskId(), scope, manual);
+            TaskData previous = locked == null ? null : locked.task;
             if (previous == null) {
                 return new TaskTransitionResult(TransitionDisposition.REJECTED, null, null,
                         "Task missing, Broker not permitted, or ownership changed");
@@ -559,11 +617,19 @@ public final class JdbcTaskStore {
             }
             persistTask(previous, next);
             updateDelayedCount(scope, previous, next);
+            boolean terminalTask = taskTerminal(next.getStatus()) && !taskTerminal(previous.getStatus());
+            boolean manualWindow = manualExecution;
+            if (dispatchDelayEvent && terminalTask && observations.telemetry().enabled()) {
+                manualWindow = jdbc.queryForObject("SELECT COUNT(*) FROM ast_task_manual_retries WHERE task_id=?",
+                        Long.class, previous.getId()) > 0;
+            }
+            observations.changed(locked.runId, effective, previousAttempt, result, manualWindow, terminalTask, workerFinished);
             if (!dispatchDelayEvent || taskTerminal(next.getStatus())) {
                 String oldRunStatus = jdbc.queryForObject("SELECT r.status FROM ast_runs r JOIN ast_jobs j "
                         + "ON j.run_id=r.id WHERE j.id=?", String.class, next.getJobId());
                 String runStatus = aggregate(next, next.getStatus(), next.getResult(), next.getErrorMessage(),
                         millis(next.getFinishedTime()));
+                observations.aggregate("run_aggregated", locked.runId, next, runStatus, terminal(runStatus));
                 if (!terminal(oldRunStatus) && terminal(runStatus)) {
                     scheduleFeedback(next.getJobId(), effective.getNow());
                 }
@@ -624,7 +690,8 @@ public final class JdbcTaskStore {
         try {
         return transaction.execute(status -> {
             writeGuard().lock(scope, false);
-            TaskData task = lockScopedTask(request.getTaskId(), scope, false);
+            LockedTask locked = lockScopedTask(request.getTaskId(), scope, false);
+            TaskData task = locked == null ? null : locked.task;
             if (task == null || !task.getJobId().equals(request.getJobId())) {
                 return LeaseRenewalResult.rejected("Task association or ownership is not renewable");
             }
@@ -913,6 +980,7 @@ public final class JdbcTaskStore {
                 jobStatus, "SUCCESS".equals(jobStatus) && states.size() == 1
                         ? resultForJob(task.getJobId()) : null, jobError, task.getJobId());
         String runId = jdbc.queryForObject("SELECT run_id FROM ast_jobs WHERE id=?", String.class, task.getJobId());
+        observations.aggregate("job_aggregated", runId, task, jobStatus, false);
         String workflowId = jdbc.queryForObject("SELECT workflow_id FROM ast_runs WHERE id=?", String.class, runId);
         if (workflowId != null) {
             return advanceWorkflow(runId, finished == null ? Instant.now() : Instant.ofEpochMilli(finished));
@@ -963,7 +1031,7 @@ public final class JdbcTaskStore {
                                 runId, key);
                         String jobId = jdbc.queryForObject("SELECT id FROM ast_jobs WHERE run_id=? AND node_key=?",
                                 String.class, runId, key);
-                        insertNodeTask(jobId, executor, now);
+                        insertNodeTask(runId, jobId, executor, now);
                     } else {
                         jdbc.update("UPDATE ast_jobs SET status='SUCCESS' WHERE run_id=? AND node_key=? AND status='WAITING'",
                                 runId, key);
@@ -1007,13 +1075,16 @@ public final class JdbcTaskStore {
         return "SUCCESS".equals(status) || "FAILED".equals(status) || "BLOCKED".equals(status);
     }
 
-    private void insertNodeTask(String jobId, String configuration, Instant now) {
+    private void insertNodeTask(String runId, String jobId, String configuration, Instant now) {
+        String taskId = UUID.randomUUID().toString();
+        String executionId = UUID.randomUUID().toString();
         jdbc.update("INSERT INTO ast_tasks(id,job_id,execution_id,status,created_at_ms,updated_at_ms,timeout_at_ms) "
                         + "VALUES (?,?,?,?,?,?, "
                         + "CASE WHEN COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(?, '$.timeoutMillis')) AS SIGNED),0)>0 "
                         + "THEN ?+CAST(JSON_UNQUOTE(JSON_EXTRACT(?, '$.timeoutMillis')) AS SIGNED) ELSE NULL END)",
-                UUID.randomUUID().toString(), jobId, UUID.randomUUID().toString(), stateMachine.initialState(), now.toEpochMilli(),
+                taskId, jobId, executionId, stateMachine.initialState(), now.toEpochMilli(),
                 now.toEpochMilli(), configuration, now.toEpochMilli(), configuration);
+        observations.created(runId, jobId, taskId, executionId);
     }
 
     private String errorForJob(String jobId) {
@@ -1085,7 +1156,17 @@ public final class JdbcTaskStore {
         }, runId);
     }
 
-    private TaskData lockScopedTask(String id, BucketWriteScope scope, boolean manual) {
+    private static final class LockedTask {
+        final String runId;
+        final TaskData task;
+
+        LockedTask(String runId, TaskData task) {
+            this.runId = runId;
+            this.task = task;
+        }
+    }
+
+    private LockedTask lockScopedTask(String id, BucketWriteScope scope, boolean manual) {
         List<String[]> rows = jdbc.query("SELECT r.id,j.id,r.broker_id,r.owner_epoch,r.bucket_id "
                         + "FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id "
                         + "JOIN ast_runs r ON r.id=j.run_id WHERE t.id=?",
@@ -1110,7 +1191,7 @@ public final class JdbcTaskStore {
         jdbc.query("SELECT id FROM ast_jobs WHERE id=? AND run_id=? FOR UPDATE",
                 (rs, index) -> rs.getString(1), row[1], row[0]);
         return jdbc.query("SELECT * FROM ast_tasks WHERE id=? AND job_id=? FOR UPDATE",
-                (rs, index) -> mapTask(rs), id, row[1]).stream().findFirst().orElse(null);
+                (rs, index) -> new LockedTask(row[0], mapTask(rs)), id, row[1]).stream().findFirst().orElse(null);
     }
 
     private boolean manualRunQuiescent(TaskData task) {
@@ -1250,10 +1331,10 @@ public final class JdbcTaskStore {
         jdbc.update("INSERT INTO ast_jobs(id, run_id, status, error_message) VALUES (?, ?, ?, ?)",
                 jobId, runId, emptyBroadcast ? "FAILED" : "READY", emptyBroadcast ? "Broadcast has no eligible Workers" : null);
         if (broadcastTargets == null) {
-            insertTask(jobId, null, triggerId, revision, now);
+            insertTask(runId, jobId, null, triggerId, revision, now);
         } else {
             for (String targetWorkerId : broadcastTargets.stream().distinct().sorted().toList()) {
-                insertTask(jobId, targetWorkerId, triggerId, revision, now);
+                insertTask(runId, jobId, targetWorkerId, triggerId, revision, now);
             }
         }
         if (emptyBroadcast) {
@@ -1278,17 +1359,23 @@ public final class JdbcTaskStore {
         }
     }
 
-    private void insertTask(String jobId, String targetWorkerId, String triggerId, int revision, Instant now) {
-        jdbc.update("""
+    private void insertTask(String runId, String jobId, String targetWorkerId, String triggerId,
+                            int revision, Instant now) {
+        String taskId = UUID.randomUUID().toString();
+        String executionId = UUID.randomUUID().toString();
+        int inserted = jdbc.update("""
                 INSERT INTO ast_tasks(id, job_id, execution_id, target_worker_id, status, created_at_ms, updated_at_ms, timeout_at_ms)
                 SELECT ?, ?, ?, ?, ?, ?, ?, CASE
                     WHEN COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(configuration, '$.timeoutMillis')) AS SIGNED), 0) > 0
                     THEN ? + CAST(JSON_UNQUOTE(JSON_EXTRACT(configuration, '$.timeoutMillis')) AS SIGNED)
                     ELSE NULL END
                 FROM ast_trigger_revisions WHERE trigger_id=? AND revision=?
-                """, UUID.randomUUID().toString(), jobId, UUID.randomUUID().toString(), targetWorkerId,
+                """, taskId, jobId, executionId, targetWorkerId,
                 stateMachine.initialState(), now.toEpochMilli(), now.toEpochMilli(), now.toEpochMilli(),
                 triggerId, revision);
+        if (inserted == 1) {
+            observations.created(runId, jobId, taskId, executionId);
+        }
     }
 
     private void scheduleFeedback(String jobId, Instant completedAt) {
@@ -1479,6 +1566,10 @@ public final class JdbcTaskStore {
 
     /** Accepts one bounded batch under the current grant, without replaying an old dispatch. */
     public boolean recoverOwnedBucket(BucketWriteScope scope) {
+        if (observations.telemetry().logging()) {
+            observations.telemetry().event("bucket_recovery_started", "bucketId", scope.getBucketId(),
+                    "bucketEpoch", scope.getEpoch());
+        }
         return Boolean.TRUE.equals(transaction.execute(status -> {
             writeGuard().lock(scope, false);
             if (!recoverOccurrenceBatch(scope)) {

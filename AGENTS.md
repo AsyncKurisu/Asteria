@@ -1,8 +1,8 @@
 # Asteria 工程约束
 
-本仓库已交付 Phase 1–4 的指定能力。当前状态、验收方式和限制以
-[能力清单](docs/capabilities.md)、[验收记录](docs/validation.md) 和真实源码为准。
-历史阶段设计保存在 [文档归档](docs/archive/phase1-4-documents.zip)，不作为最新运行契约。
+项目能力、运行契约和限制见[系统架构](docs/architecture.md)、[配置参考](docs/configuration.md)、
+[HTTP API](docs/api.md)、[Netty 协议](docs/protocol.md)、[数据库模型](docs/database-schema.md)
+和[可靠性与限制](docs/reliability-guarantees.md)，修改前应核对实际源码。
 
 ## 工作范围
 
@@ -48,11 +48,13 @@ Schedule → Occurrence → Run → Job → Task → TaskAttempt
 
 ## 验证和交付
 
+- 每次验收总用时至多 1 小时，包含准备、测试、重试、复算、报告和清理。优先短测，先定截止时间，预留收尾时间。预算不足时停止新增轮次，保留已验证证据，明确未覆盖项。不能靠自动续跑、拆分批次或沿用旧长测计划延长验收。
+
 - 按影响范围执行 Unit、真实 MySQL Integration、Netty/多 JVM E2E；分别报告实际命令和结果。
 - 环境不满足时明确失败或未执行，不通过删除测试、静默跳过或放宽断言冒充通过。
 - 故障注入只操作经身份核验的测试自有进程、端口及数据库；不得停止其他服务。
-- Linux 故障测试设施的已知平台依赖见 deployment-linux.md，适配完成前不能声称已通过。
+- Linux 故障测试须先核实测试设施的平台依赖，适配完成前不能声称已通过。
 - 历史验收只能按原口径引用；补验不等于新一次全量通过，失败记录和已知限制必须保留。
 - 修改后说明文件、Schema/API/协议变化、实际验证、局限及是否完成当前任务。
 - 更新当前六份文档；新阶段过程材料优先保留到独立归档，不重复追加多套当前契约。
-- 未经授权不得开始 Phase 5 自适应、准入、背压或 Phase 6 性能基准等工作。
+- 未经授权不得开始自适应、准入、背压或性能基准等工作。

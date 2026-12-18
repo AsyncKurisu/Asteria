@@ -21,6 +21,12 @@ final class JvmTestTelemetry {
         values.put("gcCollectionMillis", collectors.stream()
                 .mapToLong(GarbageCollectorMXBean::getCollectionTime).filter(value -> value >= 0).sum());
         values.put("gcCollectors", collectors.stream().map(GarbageCollectorMXBean::getName).sorted().toList());
+        if (Boolean.getBoolean("asteria.test.observation")) {
+            values.put("threads", ManagementFactory.getThreadMXBean().getThreadCount());
+            if (ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.OperatingSystemMXBean os) {
+                values.put("cpuNanos", os.getProcessCpuTime());
+            }
+        }
         return values;
     }
 }

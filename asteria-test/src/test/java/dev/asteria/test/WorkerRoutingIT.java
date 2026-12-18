@@ -120,6 +120,47 @@ class WorkerRoutingIT {
     }
 
     @Test
+    void prefetchQueuesOneAppointedTaskAndResumesTheNextOnlyWhenDue() throws Exception {
+        var settings = new AdmissionSettings(true, .90, .85, Duration.ofSeconds(9), true, 1);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        try (Fixture fixture = new Fixture(Duration.ofSeconds(30), settings)) {
+            WorkerContext pool = new WorkerContext(new ExecutorRegistry(Map.of("orders",
+                    context -> calls.incrementAndGet())), 1, 3);
+            try (WorkerRuntime worker = fixture.worker("fixed", Map.of(), pool, Duration.ofMillis(50))) {
+                holdPool(pool, entered, release);
+                try {
+                    assertTrue(entered.await(3, TimeUnit.SECONDS));
+                    worker.start();
+                    await(() -> !fixture.registry.onlineWorkers().isEmpty()
+                            && fixture.workerSnapshot("fixed").getActiveCount() == 1);
+                    String trigger = fixture.trigger(options("APPOINT", null, "fixed", List.of()));
+                    RunData first = fixture.triggers.fire(trigger);
+                    await(() -> fixture.workerSnapshot("fixed").getQueuedCount() == 1);
+                    RunData next = fixture.triggers.fire(trigger);
+                    TaskData delayed = awaitDelayed(() -> task(fixture.store.getRun(next.getId())),
+                            DelayReason.TEMPORARILY_OVERLOADED, 1);
+                    assertTrue(fixture.attempts(delayed).isEmpty());
+                    assertEquals(0, calls.get());
+                    release.countDown();
+                    fixture.assertSelection(fixture.completedRun(first, "SUCCESS"), "fixed");
+                    TaskData finished = fixture.completedRun(next, "SUCCESS");
+                    fixture.assertSelection(finished, "fixed");
+                    assertEquals(delayed.getExecutionId(), finished.getExecutionId());
+                    assertEquals(0, finished.getRetryCount());
+                    var attempts = fixture.attempts(finished);
+                    assertEquals(1, attempts.size());
+                    assertFalse(attempts.get(0).getDispatchedTime().isBefore(delayed.getNextDispatchAt()));
+                    assertEquals(2, calls.get());
+                } finally {
+                    release.countDown();
+                }
+            }
+        }
+    }
+
+    @Test
     void dueRetryWaitsForCapacityWithoutChangingDueTimeBudgetOrAttemptHistory() throws Exception {
         try (Fixture fixture = new Fixture()) {
             AtomicInteger calls = new AtomicInteger();
@@ -446,6 +487,40 @@ class WorkerRoutingIT {
     }
 
     @Test
+    void adaptiveStartKeepsLocalLoadAndAppliedTerminalReleasesBeforeNextHeartbeat() throws Exception {
+        String id = "adaptive-inflight";
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (Fixture fixture = new Fixture();
+             WorkerRuntime worker = fixture.worker(id, Map.of(), context -> {
+                 started.countDown();
+                 if (!release.await(5, TimeUnit.SECONDS)) {
+                     throw new IllegalStateException("Handler was not released");
+                 }
+                 context.setResult(Json.tree(true));
+             }, Duration.ofSeconds(3))) {
+            String trigger = fixture.trigger(options("ADAPTIVE", null, null, List.of()));
+            worker.start();
+            await(() -> fixture.registry.onlineWorkers().stream().anyMatch(w ->
+                    w.hasFreshCapacity(System.nanoTime(), TimeUnit.SECONDS.toNanos(1))));
+            var snapshot = fixture.workerSnapshot(id);
+            var load = snapshot.adaptiveLoad();
+            assertEquals(0, load.outstanding());
+            RunData run = fixture.triggers.fire(trigger);
+            try {
+                assertTrue(started.await(2, TimeUnit.SECONDS));
+                assertEquals("RUNNING", task(fixture.store.getRun(run.getId())).getStatus());
+                assertEquals(1, load.outstanding());
+            } finally {
+                release.countDown();
+            }
+            fixture.assertSelection(fixture.completedRun(run, "SUCCESS"), id);
+            await(() -> load.outstanding() == 0);
+            assertEquals(snapshot.getReceivedAt(), fixture.workerSnapshot(id).getReceivedAt());
+        }
+    }
+
+    @Test
     void adaptiveDispatchUsesRealLatencyAndQueuePressure() throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(30), new AdmissionSettings(false, 0.90, 0.85, Duration.ofSeconds(9)))) {
             String fastId = "adaptive-fast";
@@ -610,27 +685,23 @@ class WorkerRoutingIT {
                 List<String> selected = new ArrayList<>();
                 for (int i = 0; i < 6; i++) {
                     // Each turn compares the same eligible Workers after the previous execution has settled.
-                    Instant previousRunSettled = Instant.now();
-                    await(() -> {
-                        var workers = fixture.registry.onlineWorkers();
-                        return workers.size() == 2 && workers.stream().allMatch(worker ->
-                                worker.getReceivedAt().isAfter(previousRunSettled)
-                                        && worker.getActiveCount() == 0 && worker.getQueuedCount() == 0);
-                    });
+                    fixture.awaitIdleMembers(Set.of(a, b));
                     selected.add(fixture.completed(trigger, "SUCCESS").getWorkerId());
                 }
                 assertEquals(List.of(a, b, a, b, a, b), selected);
 
                 String hash = fixture.trigger(options("CONSISTENT_HASH", "customer-42", null, List.of()));
+                fixture.awaitIdleMembers(Set.of(a, b));
                 String owner = fixture.completed(hash, "SUCCESS").getWorkerId();
+                fixture.awaitIdleMembers(Set.of(a, b));
                 assertEquals(owner, fixture.completed(hash, "SUCCESS").getWorkerId());
-                Map<String, String> originalOwners = fixture.hashOwners(16);
+                Map<String, String> originalOwners = fixture.hashOwners(16, Set.of(a, b));
                 String c = "c-" + UUID.randomUUID();
                 try (WorkerRuntime third = fixture.worker(c, Map.of(), context -> context.setResult(Json.tree("third")),
                         Duration.ofMillis(100))) {
                     third.start();
                     await(() -> fixture.registry.onlineWorkers().size() == 3);
-                    Map<String, String> addedOwners = fixture.hashOwners(16);
+                    Map<String, String> addedOwners = fixture.hashOwners(16, Set.of(a, b, c));
                     for (Map.Entry<String, String> entry : originalOwners.entrySet()) {
                         if (!entry.getValue().equals(addedOwners.get(entry.getKey()))) {
                             assertEquals(c, addedOwners.get(entry.getKey()));
@@ -638,7 +709,7 @@ class WorkerRoutingIT {
                     }
                 }
                 await(() -> fixture.registry.onlineWorkers().size() == 2);
-                assertEquals(originalOwners, fixture.hashOwners(16), "Restored membership restores routing");
+                assertEquals(originalOwners, fixture.hashOwners(16, Set.of(a, b)), "Restored membership restores routing");
 
                 String tagged = fixture.trigger(options("APPOINT", null, a, List.of(
                         new TagFilter("region", "equals", "east"),
@@ -1040,9 +1111,22 @@ class WorkerRoutingIT {
                     Duration.ofMillis(50), Duration.ofSeconds(3));
         }
 
-        private Map<String, String> hashOwners(int count) throws Exception {
+        private void awaitIdleMembers(Set<String> expected) throws Exception {
+            // Online membership alone does not imply the same admission candidates.
+            Instant previousRunSettled = Instant.now();
+            await(() -> {
+                var online = registry.onlineWorkers();
+                return online.size() == expected.size() && online.stream().allMatch(worker ->
+                        expected.contains(worker.getRegistration().getWorkerId())
+                                && worker.getReceivedAt().isAfter(previousRunSettled)
+                                && worker.getActiveCount() == 0 && worker.getQueuedCount() == 0);
+            });
+        }
+
+        private Map<String, String> hashOwners(int count, Set<String> expected) throws Exception {
             Map<String, String> owners = new HashMap<>();
             for (int index = 0; index < count; index++) {
+                awaitIdleMembers(expected);
                 String key = "membership-" + index;
                 owners.put(key, completed(trigger(options("CONSISTENT_HASH", key, null, List.of())), "SUCCESS").getWorkerId());
             }

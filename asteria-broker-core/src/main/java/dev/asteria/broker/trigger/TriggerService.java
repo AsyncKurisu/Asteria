@@ -59,11 +59,37 @@ public final class TriggerService {
 
     /** Persists the Run/Job/Task before handing the committed run to the dispatcher. */
     public RunData fire(String id) {
+        return fire(id, null);
+    }
+
+    public RunData fire(String id, String requestKey) {
+        if (requestKey != null) {
+            RunData accepted = store.acceptedRun(requestKey);
+            if (accepted != null) {
+                return replay(id, accepted);
+            }
+        }
         if (!tasks.isActive()) {
             throw new dev.asteria.storage.BrokerFencedException("Broker is not ready");
         }
-        RunData run = store.createRun(id, clock.instant(), tasks::broadcastTargets);
+        RunData run;
+        try {
+            run = store.createRun(id, clock.instant(), tasks::broadcastTargets, requestKey);
+        } catch (org.springframework.dao.DuplicateKeyException | dev.asteria.storage.DelayedBacklogFullException race) {
+            RunData accepted = requestKey == null ? null : store.acceptedRun(requestKey);
+            if (accepted == null) {
+                throw race;
+            }
+            return replay(id, accepted);
+        }
         tasks.dispatch(run);
         return run;
+    }
+
+    private static RunData replay(String id, RunData accepted) {
+        if (!id.equals(accepted.getTriggerId())) {
+            throw new IllegalStateException("Idempotency-Key already accepted for a different trigger");
+        }
+        return accepted;
     }
 }

@@ -132,6 +132,75 @@ class WorkerAdmissionTest {
     }
 
     @Test
+    void simultaneousPrefetchRechecksReserveOnlyOneSlotAndKeepPreparationsAcrossHeartbeats() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            var selection = new WorkerSelectionService(fixture.registry, AdaptiveSettings.defaults(),
+                    new AdmissionSettings(true, .9, .85, Duration.ofSeconds(9), true, 1));
+            Connection target = fixture.register("target", 2, 6);
+            assertEquals(0, selection.delayedReleaseLimit(10));
+            heartbeat(target, "target", 2, 0, 6);
+            var worker = selection.selectForDispatch(ORDINARY, "target").getWorker();
+            assertNotNull(worker);
+            assertEquals(1, selection.delayedReleaseLimit(10));
+            var pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+            try {
+                var contenders = new ArrayList<java.util.concurrent.Future<Boolean>>();
+                for (int i = 0; i < 16; i++) {
+                    contenders.add(pool.submit(() -> selection.connectionForAdmission(worker).isPresent()));
+                }
+                int grants = 0;
+                for (var contender : contenders) {
+                    if (contender.get(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                        grants++;
+                    }
+                }
+                assertEquals(1, grants);
+            } finally {
+                pool.shutdownNow();
+            }
+            heartbeat(target, "target", 2, 0, 6);
+            assertEquals(0, selection.delayedReleaseLimit(10));
+            assertDelay(selection.selectForDispatch(ORDINARY, "target"), TEMPORARILY_OVERLOADED);
+            worker.adaptiveLoad().sending("task", "2");
+            worker.adaptiveLoad().finish("task", "1");
+            assertEquals(0, selection.delayedReleaseLimit(10));
+            worker.adaptiveLoad().finish("task", "2");
+            assertEquals(1, selection.delayedReleaseLimit(10));
+            heartbeat(target, "target", 2, 1, 6);
+            assertTrue(selection.connectionForAdmission(worker).isEmpty());
+            heartbeat(target, "target", 0, 0, 6);
+            assertEquals(3, selection.delayedReleaseLimit(10));
+            assertEquals(2, selection.delayedReleaseLimit(2));
+            fixture.time.set(Duration.ofSeconds(9).toNanos());
+            assertDelay(selection.selectForDispatch(ORDINARY, "target"), CAPACITY_SNAPSHOT_UNAVAILABLE);
+            assertEquals(0, selection.delayedReleaseLimit(10));
+        }
+    }
+
+    @Test
+    void prefetchRespectsRunningHeadroomQueueThresholdAndRegistrationGeneration() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            var selection = new WorkerSelectionService(fixture.registry, AdaptiveSettings.defaults(),
+                    new AdmissionSettings(true, .9, .5, Duration.ofSeconds(9), true, 20));
+            Connection target = fixture.register("target", 10, 6);
+            heartbeat(target, "target", 9, 0, 6);
+            assertDelay(selection.selectForDispatch(ORDINARY, "target"), TEMPORARILY_OVERLOADED);
+            heartbeat(target, "target", 8, 0, 6);
+            var old = selection.selectForDispatch(ORDINARY, "target").getWorker();
+            assertNotNull(old);
+            register(target, "target", 2, 6);
+            heartbeat(target, "target", 2, 2, 6);
+            assertTrue(selection.connectionForAdmission(old).isEmpty());
+            assertEquals(1, selection.delayedReleaseLimit(20));
+            heartbeat(target, "target", 2, 3, 6);
+            assertDelay(selection.selectForDispatch(ORDINARY, "target"), TEMPORARILY_OVERLOADED);
+            register(target, "target", 1, 0);
+            heartbeat(target, "target", 1, 0, 0);
+            assertDelay(selection.selectForDispatch(ORDINARY, "target"), TEMPORARILY_OVERLOADED);
+        }
+    }
+
+    @Test
     void validatesThresholdsAndFreshnessInterval() {
         assertTrue(AdmissionSettings.defaults().isEnabled());
         assertFalse(new AdmissionSettings(false, 1, 1, Duration.ofMillis(1)).isEnabled());

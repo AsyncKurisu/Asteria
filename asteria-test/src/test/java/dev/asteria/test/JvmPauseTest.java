@@ -154,7 +154,9 @@ class JvmPauseTest {
             }
             assertTrue(Files.size(marker) > 0, "child did not start");
             try (JvmPause pause = JvmPause.attach(port)) {
-                pause.breakAtMethod(Counter.class.getName(), "checkpoint");
+                assertThrows(IllegalArgumentException.class,
+                        () -> pause.breakAtMethod(Counter.class.getName(), "checkpoint", "(J)V"));
+                pause.breakAtMethod(Counter.class.getName(), "checkpoint", "()V");
                 pause.awaitMethod("checkpoint", Duration.ofSeconds(5));
                 long size = Files.size(marker);
                 Thread.sleep(150);
@@ -207,6 +209,10 @@ class JvmPauseTest {
     }
 
     public static final class Counter {
+        private static void checkpoint(int unused) {
+            throw new AssertionError("The child never enters the overload with a parameter");
+        }
+
         public static void main(String[] args) throws Exception {
             Path marker = Path.of(args[0]);
             while (true) {

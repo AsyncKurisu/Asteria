@@ -74,6 +74,50 @@ class BrokerFailoverScannerTest {
     }
 
     @Test
+    void fullWaveDrainsWithoutAnotherScanWhenTwoClaimsAreBusy() throws Exception {
+        FakeOperations operations = new FakeOperations();
+        operations.buckets = java.util.stream.IntStream.range(0, 8)
+                .mapToObj(BrokerFailoverScannerTest::bucket).toList();
+        operations.block = new CountDownLatch(1);
+        operations.entered = new CountDownLatch(2);
+        operations.accepted = new CountDownLatch(8);
+        try (BrokerFailoverScanner scanner = scanner(operations, "self", new AtomicLong(), bound -> 0, 8, 2)) {
+            scanner.scanOnce();
+            assertTrue(operations.entered.await(5, TimeUnit.SECONDS));
+            assertEquals(2, operations.claims.get());
+            operations.block.countDown();
+            assertTrue(operations.accepted.await(5, TimeUnit.SECONDS),
+                    () -> "Only " + operations.claims.get() + " of 8 claims survived this wave");
+            assertEquals(8, operations.claims.get());
+            assertEquals(2, operations.maximum.get());
+            assertEquals(1, operations.scans.get());
+        }
+    }
+
+    @Test
+    void queuedClaimsRecheckReadinessAfterSessionLoss() throws Exception {
+        FakeOperations operations = new FakeOperations();
+        operations.buckets = List.of(bucket(0), bucket(1), bucket(2));
+        operations.block = new CountDownLatch(1);
+        operations.entered = new CountDownLatch(1);
+        CountDownLatch checks = new CountDownLatch(3);
+        try (BrokerFailoverScanner scanner = scanner(operations, "self", new AtomicLong(), bound -> 0, 3, 1)) {
+            scanner.scanOnce();
+            assertTrue(operations.entered.await(5, TimeUnit.SECONDS));
+            operations.valid = false;
+            scanner.permitWhile(() -> {
+                checks.countDown();
+                return true;
+            });
+            operations.block.countDown();
+            // One check before accepting the first result and one before each queued claim.
+            assertTrue(checks.await(5, TimeUnit.SECONDS));
+        }
+        assertEquals(1, operations.claims.get());
+        assertEquals(1, operations.accepted.getCount());
+    }
+
+    @Test
     void boundedClaimsDoNotBlockCursorProgressAndCloseInterruptsWorkers() throws Exception {
         FakeOperations operations = new FakeOperations();
         operations.buckets = List.of(bucket(0), bucket(1), bucket(2), bucket(3));

@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -112,8 +113,10 @@ public final class BrokerFailoverScanner implements AutoCloseable {
         this.batchSize = batchSize;
         this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
         this.jitter = Objects.requireNonNull(jitter, "jitter");
+        // Keep one bounded wave while claim lanes are busy. Each queued candidate still
+        // rechecks readiness and performs the same transactional owner/epoch CAS on dequeue.
         this.claims = new ThreadPoolExecutor(maxConcurrentClaims, maxConcurrentClaims, 0, TimeUnit.SECONDS,
-                new SynchronousQueue<>(), new NamedThreads("bucket-failover-claim"));
+                new ArrayBlockingQueue<>(batchSize), new NamedThreads("bucket-failover-claim"));
     }
 
     /** Adds the application/runtime readiness gate, checked before every scan and claim. */

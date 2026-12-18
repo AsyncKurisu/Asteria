@@ -27,14 +27,17 @@ public final class AdmissionSchedulerProperties {
                                         @DefaultValue("250ms") Duration delayScanInterval,
                                         @DefaultValue("64") int delayBatchSize,
                                         @DefaultValue("4096") int maxDelayedTasks,
-                                        @DefaultValue("20") int maxDelayCount) {
+                                        @DefaultValue("20") int maxDelayCount,
+                                        @DefaultValue("false") boolean prefetchEnabled,
+                                        @DefaultValue("1") int targetQueuedTasks) {
         if (maxDelayedTasks < 1) {
             throw new IllegalArgumentException("max-delayed-tasks must be positive");
         }
         if (maxDelayCount < 1 || maxDelayCount > 1000) {
             throw new IllegalArgumentException("max-delay-count must be in [1, 1000]");
         }
-        settings = new AdmissionSettings(enabled, maxRunningUtilization, maxQueueUtilization, capacityMaxAge);
+        settings = new AdmissionSettings(enabled, maxRunningUtilization, maxQueueUtilization, capacityMaxAge,
+                prefetchEnabled, targetQueuedTasks);
         delaySettings = new DelaySettings(delayMinInterval, delayMaxInterval, delayScanInterval, delayBatchSize);
         this.maxRunningUtilization = maxRunningUtilization;
         this.maxQueueUtilization = maxQueueUtilization;

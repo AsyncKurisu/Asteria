@@ -67,8 +67,10 @@ class BrokerExecutionRecoveryE2ETest {
             kill(f.broker(owner));
             f.await(() -> f.jdbc.queryForObject("SELECT COUNT(*) FROM ast_runs WHERE occurrence_id=? AND status='SUCCESS'",
                     Integer.class, occurrence) == 1, Duration.ofSeconds(45), "Rolled back claim must execute on new owner");
-            assertEquals(1, f.jdbc.queryForObject("SELECT COUNT(*) FROM ast_runs WHERE occurrence_id=?",
-                    Integer.class, occurrence));
+            int roots = f.jdbc.queryForObject("SELECT COUNT(*) FROM ast_runs WHERE occurrence_id=?",
+                    Integer.class, occurrence);
+            assertEquals(1, roots);
+            DeliveryEvidence.zero(f, "duplicate_root_run_creation", occurrence, roots - 1);
             assertEquals("TRIGGERED", f.jdbc.queryForObject("SELECT status FROM ast_occurrences WHERE id=?",
                     String.class, occurrence));
             f.evidence("uncommitted occurrence claim rolls back then creates a single Run", Map.of("occurrence", occurrence));
@@ -79,6 +81,7 @@ class BrokerExecutionRecoveryE2ETest {
     void committedRunBeforeDispatchAndHttpResponseIsResumedWithNoExtraLogicalTask() throws Exception {
         try (ClusterFixture f = new ClusterFixture(2, Duration.ofSeconds(3), 8);
              JvmPause barrier = JvmPause.attach(f.a.debugPort)) {
+            BrokerHaMetrics.installAudits(f.jdbc);
             String trigger = f.triggerOwned("A", Map.of());
             BucketData old = f.buckets.getBucket(f.buckets.bucketFor(trigger));
             barrier.breakAtMethod("dev.asteria.broker.task.TaskService", "dispatch");
@@ -89,7 +92,9 @@ class BrokerExecutionRecoveryE2ETest {
             assertEquals("READY", ready.getStatus());
             assertEquals(0, ready.getCurrentAttemptNo());
             assertTrue(attempts(f, ready).isEmpty());
+            long fault = DeliveryEvidence.now(f);
             kill(f.a);
+            long confirmed = DeliveryEvidence.now(f);
             response.handle((value, failure) -> null).get(10, TimeUnit.SECONDS);
             awaitAdopted(f, run, old, "B");
             awaitSuccess(f, run);
@@ -100,6 +105,7 @@ class BrokerExecutionRecoveryE2ETest {
             assertEquals(1, attempts(f, finished).size());
             assertEquals(1, f.jdbc.queryForObject("SELECT COUNT(*) FROM ast_runs WHERE trigger_id=?", Integer.class, trigger));
             f.assertProcessResult(finished);
+            DeliveryEvidence.broker(f, old, finished, fault, confirmed);
         }
     }
 
@@ -132,7 +138,10 @@ class BrokerExecutionRecoveryE2ETest {
              JvmPause workerBarrier = JvmPause.attach(f.worker("worker-A").debugPort)) {
             String trigger = f.triggerOwned("A", Map.of("dispatch", appoint("worker-A"),
                     "parameters", Map.of()));
-            workerBarrier.breakAtMethod("dev.asteria.worker.TaskRunner", "reportFinal");
+            // Normal execution reports the Handler end timestamp directly to the five-argument overload.
+            workerBarrier.breakAtMethod("dev.asteria.worker.TaskRunner", "reportFinal",
+                    "(Ldev/asteria/remote/Connection;Ldev/asteria/protocol/MessageType;"
+                            + "Ldev/asteria/protocol/payload/AttemptPayload;IJ)V");
             String run = f.fire(trigger);
             workerBarrier.awaitMethod("reportFinal", Duration.ofSeconds(10));
             TaskData first = task(f.store.getRun(run));

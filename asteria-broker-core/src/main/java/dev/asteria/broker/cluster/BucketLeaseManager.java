@@ -481,6 +481,16 @@ public final class BucketLeaseManager implements BucketAuthorization, AutoClosea
                 && nanoTime.getAsLong() - grant.deadline < 0;
     }
 
+    /** Scrapes never call validSession(), which would probe MySQL and mutate grant state. */
+    public long observedOwnedBuckets() {
+        if (closed || sessionLost) {
+            return 0;
+        }
+        long now = nanoTime.getAsLong();
+        return grants.values().stream().filter(grant -> grant.ready && grant.allowed
+                && !fenced.containsKey(grant.scope.getBucketId()) && now - grant.deadline < 0).count();
+    }
+
     @Override
     public Optional<BucketWriteScope> currentScope(int bucketId) {
         Grant grant = grants.get(bucketId);

@@ -1,6 +1,7 @@
 package dev.asteria.broker.worker.selection;
 
 import dev.asteria.broker.trigger.ExecutorConfiguration;
+import dev.asteria.common.metrics.ExperimentTrace;
 import dev.asteria.broker.worker.WorkerRegistry;
 import dev.asteria.broker.worker.WorkerRegistry.RegisteredWorker;
 import dev.asteria.remote.Connection;
@@ -15,6 +16,7 @@ import java.util.Optional;
 public final class WorkerSelectionService {
     private final WorkerRegistry registry;
     private final WorkerSelectors selectors;
+    private final AdaptiveSettings settings;
     private final AdmissionController admission;
 
     public WorkerSelectionService(WorkerRegistry registry) {
@@ -28,6 +30,7 @@ public final class WorkerSelectionService {
     public WorkerSelectionService(WorkerRegistry registry, AdaptiveSettings settings,
                                   AdmissionSettings admissionSettings) {
         this.registry = Objects.requireNonNull(registry, "registry");
+        this.settings = settings;
         selectors = new WorkerSelectors(settings, registry::metricsTimeNanos);
         admission = new AdmissionController(admissionSettings);
     }
@@ -45,6 +48,11 @@ public final class WorkerSelectionService {
 
     /** Distinguishes temporary capacity limits from the absence of a business-eligible Worker. */
     public Selection selectForDispatch(ExecutorConfiguration configuration, String fixedTargetWorkerId) {
+        return selectForDispatch(configuration, fixedTargetWorkerId, null, null);
+    }
+
+    public Selection selectForDispatch(ExecutorConfiguration configuration, String fixedTargetWorkerId,
+                                       ExperimentTrace trace, String runId) {
         var snapshot = registry.workersSnapshot();
         var eligible = WorkerFilter.businessCandidates(snapshot, configuration, enabledWorkers(snapshot));
         String target = fixedTargetWorkerId;
@@ -77,15 +85,47 @@ public final class WorkerSelectionService {
         if (fixedTargetWorkerId != null) {
             return new Selection(Outcome.ADMIT, admissible.get(0), null);
         }
-        return selectors.select(configuration.getApplicationName(), configuration.getExecutorName(),
-                        configuration.getDispatch(), admissible)
-                .map(worker -> new Selection(Outcome.ADMIT, worker, null)).orElseGet(Selection::noEligibleWorker);
+        boolean observe = trace != null && trace.routing();
+        long start = observe ? System.nanoTime() : 0;
+        var selected = selectors.select(configuration.getApplicationName(), configuration.getExecutorName(),
+                configuration.getDispatch(), admissible);
+        if (observe) {
+            long elapsed = System.nanoTime() - start;
+            int expired = 0;
+            int cold = 0;
+            for (var worker : admissible) {
+                var metrics = worker.getMetrics();
+                if (metrics == null || metrics.getSampleCount() < 5) {
+                    cold++;
+                } else if (now - metrics.getReceivedAtNanos() >= settings.metricsMaxAgeNanos()) {
+                    expired++;
+                }
+            }
+            trace.emit("route", start, runId, configuration.getDispatch().getLoadBalanceType(), elapsed,
+                    admissible.size(), cold, expired,
+                    selected.map(worker -> worker.getRegistration().getWorkerId()).orElse(""),
+                    selected.map(worker -> worker.adaptiveLoad().outstanding()).orElse(0));
+        }
+        return selected.map(worker -> new Selection(Outcome.ADMIT, worker, null)).orElseGet(Selection::noEligibleWorker);
     }
 
-    /** Rechecks current capacity and registration before the dispatch transaction creates an Attempt. */
+    /** In prefetch mode a successful recheck also starts one local estimate, owned by Dispatch. */
     public Optional<Connection> connectionForAdmission(RegisteredWorker worker) {
-        return registry.connectionFor(worker, current -> admission.assess(current, registry.metricsTimeNanos())
-                == AdmissionController.Capacity.ADMISSIBLE);
+        return registry.connectionFor(worker, current -> admission.admit(current, registry.metricsTimeNanos()));
+    }
+
+    /** Aggregate pacing hint only. The eventual dispatch still checks tags, targets and live capacity. */
+    public int delayedReleaseLimit(int limit) {
+        var workers = registry.onlineWorkers();
+        long now = registry.metricsTimeNanos();
+        int total = 0;
+        for (var worker : workers) {
+            total += Math.min(limit - total, admission.releaseHint(worker, now));
+            if (total == limit) {
+                break;
+            }
+        }
+        return total;
     }
 
     /** Returns the deterministic Fluxion-compatible target snapshot used by Broker broadcasts. */

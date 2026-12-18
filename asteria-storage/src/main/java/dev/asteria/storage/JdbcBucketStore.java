@@ -1,5 +1,6 @@
 package dev.asteria.storage;
 
+import dev.asteria.common.metrics.Telemetry;
 import javax.sql.DataSource;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -15,6 +16,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 public final class JdbcBucketStore {
     private final DataSource source;
     private final JdbcTemplate jdbc;
+    private final Telemetry telemetry;
     private final TransactionTemplate transactions;
     private final long bucketLeaseMillis;
     private final RebalanceMigrationPolicy migrationPolicy;
@@ -31,6 +33,12 @@ public final class JdbcBucketStore {
 
     /** Configures source-side migration limits independently of execution retry policy. */
     public JdbcBucketStore(DataSource source, Duration bucketLeaseDuration, RebalanceMigrationPolicy migrationPolicy) {
+        this(source, bucketLeaseDuration, migrationPolicy, Telemetry.OFF);
+    }
+
+    public JdbcBucketStore(DataSource source, Duration bucketLeaseDuration, RebalanceMigrationPolicy migrationPolicy,
+                           Telemetry telemetry) {
+        this.telemetry = telemetry;
         this.source = Objects.requireNonNull(source, "DataSource required");
         this.migrationPolicy = Objects.requireNonNull(migrationPolicy, "Migration policy required");
         Objects.requireNonNull(bucketLeaseDuration, "Bucket lease duration required");
@@ -330,7 +338,7 @@ public final class JdbcBucketStore {
                                               BucketWriteScope scope, BrokerSession session,
                                               BucketAuthorization authorization) {
         validateId(target);
-        BucketWriteGuard guard = new BucketWriteGuard(source, session, authorization);
+        BucketWriteGuard guard = new BucketWriteGuard(source, session, authorization, telemetry);
         return transactions.execute(status -> {
             lockMigrationControl();
             lockMembers(scope.getBrokerId(), target);
@@ -354,7 +362,7 @@ public final class JdbcBucketStore {
 
     public BucketTransferData cancelTransfer(String id, Instant now, BucketWriteScope scope,
                                              BrokerSession session, BucketAuthorization authorization) {
-        BucketWriteGuard guard = new BucketWriteGuard(source, session, authorization);
+        BucketWriteGuard guard = new BucketWriteGuard(source, session, authorization, telemetry);
         return transactions.execute(status -> {
             guard.lock(scope, false);
             BucketTransferData transfer = getTransfer(id);
@@ -379,7 +387,7 @@ public final class JdbcBucketStore {
      */
     public void processRebalance(BrokerSession session, BucketAuthorization authorization, IntPredicate localIdle) {
         Objects.requireNonNull(localIdle, "Local activity predicate required");
-        BucketWriteGuard guard = new BucketWriteGuard(source, session, authorization);
+        BucketWriteGuard guard = new BucketWriteGuard(source, session, authorization, telemetry);
         List<String> intents = jdbc.queryForList("SELECT id FROM ast_rebalance_intents WHERE source_broker_id=? "
                         + "AND source_instance_id=? AND status='READY' ORDER BY bucket_id LIMIT ?", String.class,
                 session.getBrokerId(), session.getInstanceId(), migrationPolicy.getBatchSize());
@@ -497,7 +505,7 @@ public final class JdbcBucketStore {
                     for (String member : members) {
                         jdbc.queryForList("SELECT id FROM ast_brokers WHERE id=? FOR SHARE", member);
                     }
-                    BucketWriteGuard guard = new BucketWriteGuard(source, session, authorization);
+                    BucketWriteGuard guard = new BucketWriteGuard(source, session, authorization, telemetry);
                     guard.lock(scope, false);
                     BucketData bucket = lockedBucket(scope.getBucketId());
                     transfer = getTransfer(id);
@@ -555,6 +563,14 @@ public final class JdbcBucketStore {
                             transfer.getTargetBrokerId(), target.get(0), epoch, expiry, time, bucket.getId());
                     jdbc.update("UPDATE ast_bucket_transfers SET status='COMPLETED',blocked_reason=NULL,finished_at_ms=? WHERE id=?", time, id);
                     finishIntent(transfer, "COMPLETED", null, time);
+                    if (telemetry != Telemetry.OFF) {
+                        BucketTransferData completed = transfer;
+                        CommittedObservation.register(() -> {
+                            telemetry.increment(Telemetry.Count.BUCKET_REBALANCE_COUNT);
+                            telemetry.event("bucket_rebalanced", "bucketId", bucket.getId(), "bucketEpoch", epoch,
+                                    "origin", completed.getOrigin(), "target", completed.getTargetBrokerId());
+                        });
+                    }
                     long committedAt = databaseNow();
                     List<String> finalTarget = eligibleTarget(transfer.getTargetBrokerId(), committedAt, intent != null);
                     if (!session.isValid() || !authorization.isCurrent(scope) || databaseNow() >= bucket.getLeaseExpireAt().toEpochMilli()

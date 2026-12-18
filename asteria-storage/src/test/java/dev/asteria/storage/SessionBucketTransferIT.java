@@ -14,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class SessionBucketTransferIT {
     @Test
-    void handoffBindsTargetSessionAndAdvancesEpochOnlyAfterDrain() {
+    void handoffBindsTargetSessionAndAdvancesEpochOnlyAfterDrain() throws Exception {
         String url = System.getenv("ASTERIA_TEST_MYSQL_URL");
         assertNotNull(url, "ASTERIA_TEST_MYSQL_URL required");
         String user = System.getenv("ASTERIA_TEST_MYSQL_USER");
@@ -22,14 +22,15 @@ class SessionBucketTransferIT {
         String name = "p4handoff_" + UUID.randomUUID().toString().replace("-", "");
         JdbcTemplate admin = new JdbcTemplate(new DriverManagerDataSource(url, user, password));
         admin.execute("CREATE DATABASE " + name + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin");
-        try {
+        try (var metrics = TelemetryIT.metrics()) {
             int query = url.indexOf('?');
             String base = query < 0 ? url : url.substring(0, query);
             String suffix = query < 0 ? "" : url.substring(query);
             DriverManagerDataSource source = new DriverManagerDataSource(
                     base.substring(0, base.lastIndexOf('/') + 1) + name + suffix, user, password);
             Flyway.configure().dataSource(source).load().migrate();
-            JdbcBucketStore store = new JdbcBucketStore(source, Duration.ofSeconds(9));
+            JdbcBucketStore store = new JdbcBucketStore(source, Duration.ofSeconds(9),
+                    new RebalanceMigrationPolicy(), metrics);
             store.initialize(64, List.of("a"));
             try (BrokerSession a = store.openSession("a", "a"); BrokerSession b = store.openSession("b", "b")) {
                 JdbcBucketOwnershipRepository repository = new JdbcBucketOwnershipRepository(source);
@@ -51,6 +52,8 @@ class SessionBucketTransferIT {
                 store.advanceTransfers(a, Instant.now(), id -> true, authorization);
                 BucketData result = repository.getOwnership(0);
                 assertEquals("COMPLETED", store.getTransfer(transfer.getId()).getStatus());
+                TelemetryIT.assertCount(metrics, "bucket_rebalance_count", 1);
+                TelemetryIT.assertCount(metrics, "bucket_failover_count", 0);
                 assertEquals("b", result.getOwnerBrokerId());
                 assertEquals(b.getInstanceId(), result.getOwnerInstanceId());
                 assertEquals(scope.getEpoch() + 1, result.getEpoch());

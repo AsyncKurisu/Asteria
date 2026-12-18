@@ -32,6 +32,27 @@ public final class DelaySettings {
         return nextDelay(ThreadLocalRandom.current()::nextLong);
     }
 
+    Duration graduatedDelay(long previousDelays) {
+        return graduatedDelay(previousDelays, ThreadLocalRandom.current()::nextLong);
+    }
+
+    Duration graduatedDelay(long previousDelays, LongUnaryOperator randomBelow) {
+        int tier = (int) Math.min(4, previousDelays);
+        long lower = scaled(tier == 4 ? 10 : 1 << tier);
+        long upper = switch (tier) {
+            case 0 -> scaled(3);
+            case 1 -> scaled(6);
+            case 2 -> scaled(10);
+            case 3 -> scaled(20);
+            default -> maxMillis;
+        };
+        return Duration.ofMillis(lower + randomBelow.applyAsLong(upper - lower + 1));
+    }
+
+    private long scaled(int factor) {
+        return minMillis > maxMillis / factor ? maxMillis : minMillis * factor;
+    }
+
     Duration nextDelay(LongUnaryOperator randomBelow) {
         long choices = maxMillis - minMillis + 1;
         return Duration.ofMillis(minMillis + randomBelow.applyAsLong(choices));

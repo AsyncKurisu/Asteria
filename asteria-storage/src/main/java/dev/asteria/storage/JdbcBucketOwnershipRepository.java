@@ -1,5 +1,6 @@
 package dev.asteria.storage;
 
+import dev.asteria.common.metrics.Telemetry;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
@@ -21,6 +22,13 @@ public final class JdbcBucketOwnershipRepository implements BucketOwnershipRepos
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
     private final long durationMillis;
+    private Telemetry telemetry = Telemetry.OFF;
+
+    public JdbcBucketOwnershipRepository(DataSource source, Duration duration, Duration renewalInterval,
+                                         Telemetry telemetry) {
+        this(source, duration, renewalInterval);
+        this.telemetry = telemetry;
+    }
 
     /** Uses a 30-second lease. */
     public JdbcBucketOwnershipRepository(DataSource source) {
@@ -166,6 +174,15 @@ public final class JdbcBucketOwnershipRepository implements BucketOwnershipRepos
                 jdbc.update("UPDATE ast_rebalance_intents SET status='ABORTED_FAILOVER',blocked_reason='SOURCE_LEASE_EXPIRED',"
                         + "updated_at_ms=" + NOW + " WHERE id=?", intent.get("id"));
             }
+            if (telemetry != Telemetry.OFF) {
+                CommittedObservation.register(() -> {
+                    telemetry.increment(Telemetry.Count.BUCKET_FAILOVER_COUNT);
+                    telemetry.event("bucket_lease_expired", "bucketId", current.getId(),
+                            "bucketEpoch", current.getEpoch(), "oldOwner", current.getOwnerBrokerId(),
+                            "expiredAt", current.getLeaseExpireAt().toString());
+                    telemetry.event("bucket_takeover_committed", "bucketId", current.getId(), "bucketEpoch", epoch);
+                });
+            }
             return confirmGrant(current.getId());
         });
     }
@@ -239,6 +256,10 @@ public final class JdbcBucketOwnershipRepository implements BucketOwnershipRepos
             }
             int changed = update(current, current.getOwnerBrokerId(), current.getOwnerInstanceId(), current.getEpoch(),
                     "ACTIVE", current.getLeaseExpireAt().toEpochMilli(), true);
+            if (changed == 1 && telemetry.logging()) {
+                CommittedObservation.register(() -> telemetry.event("bucket_activated",
+                        "bucketId", scope.getBucketId(), "bucketEpoch", scope.getEpoch()));
+            }
             return changed == 1 ? confirmGrant(current.getId()) : rejected(bucket(current.getId(), false), "ACTIVATION_PRECONDITION_FAILED");
         });
     }
@@ -278,6 +299,27 @@ public final class JdbcBucketOwnershipRepository implements BucketOwnershipRepos
 
     @Override
     public BucketOwnershipResult renew(int id, BrokerSession session, long expectedEpoch) {
+        BucketOwnershipResult result;
+        try {
+            result = renewGrant(id, session, expectedEpoch);
+        } catch (RuntimeException failure) {
+            renewalFailed(id, expectedEpoch);
+            throw failure;
+        }
+        if (!result.isApplied()) {
+            renewalFailed(id, expectedEpoch);
+        }
+        return result;
+    }
+
+    private void renewalFailed(int id, long epoch) {
+        telemetry.increment(Telemetry.Count.BUCKET_LEASE_RENEW_FAILURE);
+        if (telemetry.logging()) {
+            telemetry.event("bucket_renewal_failed", "bucketId", id, "bucketEpoch", epoch);
+        }
+    }
+
+    private BucketOwnershipResult renewGrant(int id, BrokerSession session, long expectedEpoch) {
         validateEpoch(expectedEpoch);
         return change(id, session, (current, now) -> {
             if (!owned(current, session, expectedEpoch, now)) {
@@ -293,6 +335,9 @@ public final class JdbcBucketOwnershipRepository implements BucketOwnershipRepos
                     current.getState(), expiry, true);
             if (changed == 0 && !samePersisted(current, expiry)) {
                 return rejected(bucket(id, false), "OWNERSHIP_EXPIRED_OR_CHANGED");
+            }
+            if (telemetry.enabled()) {
+                CommittedObservation.register(() -> telemetry.increment(Telemetry.Count.BUCKET_LEASE_RENEW_SUCCESS));
             }
             return confirmGrant(id);
         });

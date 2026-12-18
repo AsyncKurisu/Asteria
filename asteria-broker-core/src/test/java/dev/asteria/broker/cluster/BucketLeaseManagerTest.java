@@ -185,7 +185,9 @@ class BucketLeaseManagerTest {
         BucketLeaseManager manager = new BucketLeaseManager(operations, Duration.ofSeconds(10), 1, nano::get);
         manager.processBucket(operations.bucket);
         assertTrue(manager.currentScope(0).isPresent());
+        assertEquals(1, manager.observedOwnedBuckets());
         nano.set(Duration.ofSeconds(30).toNanos());
+        assertEquals(0, manager.observedOwnedBuckets());
         assertTrue(manager.currentScope(0).isEmpty());
         manager.processBucket(operations.bucket);
         assertTrue(manager.currentScope(0).isPresent());

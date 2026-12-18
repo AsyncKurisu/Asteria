@@ -11,6 +11,8 @@ import dev.asteria.remote.Connection;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.time.Duration;
+import dev.asteria.common.metrics.Telemetry;
+import dev.asteria.common.metrics.Telemetry.Latency;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -27,6 +29,7 @@ final class TaskRunner implements AutoCloseable {
     private final int reportMaxAttempts;
     private final Duration reportRetryInterval;
     private final double leaseRenewRatio;
+    private final Telemetry telemetry;
     private final WorkerExecutionMetrics metrics;
     private final ConcurrentHashMap<String, TaskExecution> executions = new ConcurrentHashMap<>();
     private final ScheduledThreadPoolExecutor reportRetries = new ScheduledThreadPoolExecutor(
@@ -55,6 +58,7 @@ final class TaskRunner implements AutoCloseable {
         this.reportMaxAttempts = reportMaxAttempts;
         this.reportRetryInterval = Objects.requireNonNull(reportRetryInterval);
         this.metrics = Objects.requireNonNull(metrics);
+        this.telemetry = context.telemetry;
         if (!Double.isFinite(leaseRenewRatio) || leaseRenewRatio <= 0 || leaseRenewRatio >= 1) {
             throw new IllegalArgumentException("Lease renewal ratio must be finite and strictly between zero and one");
         }
@@ -91,10 +95,27 @@ final class TaskRunner implements AutoCloseable {
                     throw new RejectedExecutionException("Worker task runner is closed");
                 }
                 // Keep the mapping private until the bounded pool has accepted this execution.
+                if (telemetry.logging()) {
+                    execution.trace("worker_received", false);
+                }
+                execution.enqueued = telemetry.enabled() ? System.nanoTime() : 0;
                 context.execute(execution);
+                if (telemetry.experiment() != null && telemetry.experiment().routing()) {
+                    telemetry.experiment().emit("depth", System.nanoTime(), task.getRunId(),
+                            context.capacity().getQueuedCount());
+                }
+                if (telemetry.experiment() != null) {
+                    telemetry.experiment().emit("worker", System.nanoTime(), task.getRunId(), task.getExecutionId(),
+                            task.getTaskId(), task.getAttemptNo(), task.getFencingToken());
+                }
                 return execution;
             });
         } catch (WorkerContext.QueueFullException rejected) {
+            if (telemetry.experiment() != null) {
+                telemetry.experiment().emit("reject", System.nanoTime(), task.getRunId(), task.getExecutionId(),
+                        task.getTaskId(), task.getAttemptNo(), task.getFencingToken());
+            }
+            execution.trace("worker_rejected", true);
             return new DispatchAck(task.getTaskId(), task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(),
                     false, rejected.getMessage(), DispatchAck.RejectionCode.QUEUE_FULL_BEFORE_START);
         } catch (RejectedExecutionException rejected) {
@@ -132,11 +153,25 @@ final class TaskRunner implements AutoCloseable {
     }
 
     private void reportFinal(Connection connection, MessageType type, AttemptPayload payload, int attempt) {
+        reportFinal(connection, type, payload, attempt, 0);
+    }
+
+    private void reportFinal(Connection connection, MessageType type, AttemptPayload payload, int attempt,
+                             long finishedNanos) {
         if (closed || !connection.isOpen()) {
             return;
         }
         try {
+            long sent = telemetry.enabled() ? System.nanoTime() : 0;
             connection.request(type, payload, requestTimeout).whenComplete((reply, failure) -> {
+                if (telemetry.enabled() && failure == null && reply != null
+                        && reply.getPayload() instanceof ReportAck ack && sameAttempt(payload, ack)) {
+                    long received = System.nanoTime();
+                    telemetry.record(Latency.REPORT, received - sent);
+                    if (finishedNanos != 0 && ack.isAccepted()) {
+                        telemetry.record(Latency.ACK, received - finishedNanos);
+                    }
+                }
                 boolean accepted = failure == null && reply != null
                         && reply.getPayload() instanceof ReportAck acknowledgement
                         && sameAttempt(payload, acknowledgement) && acknowledgement.isAccepted();
@@ -151,7 +186,7 @@ final class TaskRunner implements AutoCloseable {
                 }
                 if (!accepted && attempt < reportMaxAttempts && !closed) {
                     try {
-                        reportRetries.schedule(() -> reportFinal(connection, type, payload, attempt + 1),
+                        reportRetries.schedule(() -> reportFinal(connection, type, payload, attempt + 1, finishedNanos),
                                 reportRetryInterval.toMillis(), TimeUnit.MILLISECONDS);
                     } catch (RejectedExecutionException ignored) {
                         // Worker shutdown drops its in-memory report retry.
@@ -163,7 +198,7 @@ final class TaskRunner implements AutoCloseable {
             });
         } catch (RuntimeException failure) {
             if (attempt < reportMaxAttempts && !closed) {
-                reportRetries.schedule(() -> reportFinal(connection, type, payload, attempt + 1),
+                reportRetries.schedule(() -> reportFinal(connection, type, payload, attempt + 1, finishedNanos),
                         reportRetryInterval.toMillis(), TimeUnit.MILLISECONDS);
             }
         }
@@ -187,7 +222,16 @@ final class TaskRunner implements AutoCloseable {
         private Thread thread;
         private final long renewalInterval;
         private ScheduledFuture<?> renewalTask;
+        private long enqueued;
         private boolean renewalPending;
+
+        private void trace(String event, boolean exceptional) {
+            if (telemetry.logging() && (exceptional || telemetry.sampled(task.getExecutionId()))) {
+                telemetry.event(event, "executionId", task.getExecutionId(), "attemptNo", task.getAttemptNo(),
+                        "runId", task.getRunId(), "taskId", task.getTaskId(), "workerId", workerId);
+            }
+        }
+
         private boolean renewalStopped;
         private boolean abandoned;
         private boolean brokerFenced;
@@ -202,6 +246,14 @@ final class TaskRunner implements AutoCloseable {
 
         @Override
         public void run() {
+            if (telemetry.enabled()) {
+                long dequeued = System.nanoTime();
+                telemetry.record(Latency.QUEUE, dequeued - enqueued);
+                if (telemetry.experiment() != null && telemetry.experiment().routing()) {
+                    telemetry.experiment().emit("queue", dequeued, task.getRunId(), task.getExecutionId(),
+                            task.getAttemptNo(), dequeued - enqueued);
+                }
+            }
             synchronized (this) {
                 if (state != ExecutionState.QUEUED) {
                     return;
@@ -219,10 +271,14 @@ final class TaskRunner implements AutoCloseable {
         private void executeBusiness() {
             ReportAck acknowledgement;
             try {
+                long sent = telemetry.enabled() ? System.nanoTime() : 0;
                 acknowledgement = (ReportAck) connection.request(MessageType.TASK_STARTED,
                         new TaskStarted(task.getJobId(), task.getTaskId(),
                                 task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(), workerId, Instant.now()), requestTimeout)
                         .get(requestTimeout.toMillis(), TimeUnit.MILLISECONDS).getPayload();
+                if (telemetry.enabled() && sameAttempt(task, acknowledgement)) {
+                    telemetry.record(Latency.STARTED, System.nanoTime() - sent);
+                }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 finishStoppedIfCancelled();
@@ -277,16 +333,25 @@ final class TaskRunner implements AutoCloseable {
             AttemptPayload finalReport;
             MessageType finalType;
             long executionNanos = 0;
+            long finishedNanos = 0;
+            Instant finishedAt = null;
+            trace("execution_started", false);
             try {
                 long startedAt = metrics.nanoTime();
                 try {
                     executor.execute(taskContext);
                 } finally {
                     executionNanos = metrics.nanoTime() - startedAt;
+                    if (telemetry.enabled()) {
+                        finishedNanos = System.nanoTime();
+                        finishedAt = Instant.now();
+                        telemetry.record(Latency.EXECUTION, executionNanos);
+                    }
                 }
                 finalType = MessageType.TASK_SUCCESS;
                 finalReport = new TaskSuccess(task.getJobId(), task.getTaskId(),
-                        task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(), workerId, Instant.now(), taskContext.getResult());
+                        task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(), workerId,
+                        finishedAt == null ? Instant.now() : finishedAt, taskContext.getResult());
                 if (Json.writeBytes(finalReport).length > ProtocolMessage.MAX_PAYLOAD_BYTES) {
                     throw new IllegalArgumentException("Executor result exceeds the RPC payload limit");
                 }
@@ -299,10 +364,11 @@ final class TaskRunner implements AutoCloseable {
                 }
                 finalType = MessageType.TASK_FAILED;
                 finalReport = new TaskFailed(task.getJobId(), task.getTaskId(),
-                        task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(), workerId, Instant.now(),
-                        truncate(message, 4096), truncate(stack.toString(), 32768), true);
+                        task.getExecutionId(), task.getAttemptNo(), task.getFencingToken(), workerId,
+                        finishedAt == null ? Instant.now() : finishedAt, truncate(message, 4096), truncate(stack.toString(), 32768), true);
             }
 
+            trace("execution_finished", finalType == MessageType.TASK_FAILED);
             synchronized (this) {
                 if (abandoned) {
                     finishAbandonedLocked();
@@ -319,7 +385,7 @@ final class TaskRunner implements AutoCloseable {
                 stopRenewalLocked();
             }
             executions.remove(attemptKey(task), this);
-            reportFinal(connection, finalType, finalReport, 1);
+            reportFinal(connection, finalType, finalReport, 1, finishedNanos);
         }
 
         private synchronized void afterSubmission() {

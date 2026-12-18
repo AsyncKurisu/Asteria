@@ -2,12 +2,16 @@ package dev.asteria.broker.task;
 
 import dev.asteria.broker.trigger.ExecutorConfiguration;
 import dev.asteria.broker.cluster.BucketActivity;
+import dev.asteria.broker.worker.AdaptiveLoad;
 import dev.asteria.broker.worker.WorkerRegistry;
 import dev.asteria.broker.worker.selection.AdaptiveSettings;
 import dev.asteria.broker.worker.selection.AdmissionSettings;
 import dev.asteria.broker.worker.selection.DispatchOptions;
 import dev.asteria.broker.worker.selection.WorkerSelectionService;
 import dev.asteria.common.json.Json;
+import dev.asteria.common.metrics.Telemetry;
+import dev.asteria.common.metrics.Telemetry.Count;
+import dev.asteria.common.metrics.Telemetry.Latency;
 import dev.asteria.common.thread.NamedThreads;
 import dev.asteria.common.thread.ExecutorShutdown;
 import dev.asteria.protocol.MessageType;
@@ -46,7 +50,9 @@ public final class TaskService implements RpcHandler, AutoCloseable {
     private final WorkerSelectionService selection;
     private final boolean admissionEnabled;
     private final DelaySettings delaySettings;
+    private final boolean prefetchEnabled;
     private final DelayScanner delayScanner;
+    private final Telemetry telemetry;
     private final AdmissionMetrics admissionMetrics;
     private final Clock clock;
     private final Duration requestTimeout;
@@ -103,6 +109,7 @@ public final class TaskService implements RpcHandler, AutoCloseable {
         this.workers = Objects.requireNonNull(workers);
         this.admissionMetrics = Objects.requireNonNull(admissionMetrics);
         admissionEnabled = Objects.requireNonNull(admissionSettings).isEnabled();
+        prefetchEnabled = admissionSettings.isPrefetchEnabled();
         selection = new WorkerSelectionService(workers, adaptiveSettings, admissionSettings);
         this.delaySettings = Objects.requireNonNull(delaySettings);
         this.clock = Objects.requireNonNull(clock);
@@ -118,7 +125,12 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                 new ArrayBlockingQueue<>(256), new NamedThreads("task-dispatch"), new ThreadPoolExecutor.AbortPolicy());
         maintenance = new ScheduledThreadPoolExecutor(1, new NamedThreads("task-maintenance"));
         maintenance.setRemoveOnCancelPolicy(true);
-        delayScanner = new DelayScanner(store, activity, delaySettings, this::isActive);
+        delayScanner = new DelayScanner(store, activity, delaySettings, this::isActive,
+                prefetchEnabled ? () -> selection.delayedReleaseLimit(dispatchPageLimit()) : null,
+                (task, scope) -> enqueue(null, task, scope));
+        telemetry = store.observations().telemetry();
+        telemetry.gauge("broker.pending.dispatches", this::pendingDispatches);
+        admissionMetrics.bind(telemetry);
     }
 
     /** Starts only after this Broker owns its identity lock and RPC listener. */
@@ -182,13 +194,17 @@ public final class TaskService implements RpcHandler, AutoCloseable {
         }
     }
 
+    private Duration capacityDelay(TaskData task) {
+        return prefetchEnabled ? delaySettings.graduatedDelay(task.getDelayCount()) : delaySettings.nextDelay();
+    }
+
     private void defer(TaskData task, BucketWriteScope scope, DelayReason reason) {
         if (!permitted.getAsBoolean() || !store.isScopeCurrent(scope)) {
             return;
         }
         try {
             admissionMetrics.capacityTransition(
-                    store.applyTaskEvent(TaskEvent.capacityDelay(task, reason, delaySettings.nextDelay()).withScope(scope)));
+                    store.applyTaskEvent(TaskEvent.capacityDelay(task, reason, capacityDelay(task)).withScope(scope)));
         } catch (RuntimeException failure) {
             // A failed capacity-delay write does not provide a business failure fact.
             System.getLogger(TaskService.class.getName()).log(System.Logger.Level.WARNING,
@@ -235,11 +251,25 @@ public final class TaskService implements RpcHandler, AutoCloseable {
             }
             try (var processing = activity.begin(run.getBucketId())) {
                 TaskEvent event = reportEvent(request).withScope(run.getScope());
-                if (!workers.isBound(connection, event.getWorkerId())) {
+                var binding = workers.boundLoad(connection, event.getWorkerId());
+                if (binding.isEmpty()) {
                     return CompletableFuture.completedFuture(reportAck(identity, ReportDisposition.REJECTED,
                             "Worker connection mismatch"));
                 }
-                TaskTransitionResult result = store.applyTaskEvent(event);
+                Instant finished = switch (request.getType()) {
+                    case TASK_SUCCESS -> ((TaskSuccess) request.getPayload()).getReportedAt();
+                    case TASK_FAILED -> ((TaskFailed) request.getPayload()).getReportedAt();
+                    default -> null;
+                };
+                TaskTransitionResult result = store.applyTaskEvent(event, finished);
+                if ("STALE_ATTEMPT".equals(result.getRejectionCode())) {
+                    telemetry.increment(Count.STALE_ATTEMPT_CALLBACK_REJECTED);
+                }
+                if (telemetry.logging() && !result.isAccepted()) {
+                    telemetry.event("callback_rejected", "runId", run.getId(), "taskId", identity.getTaskId(),
+                            "executionId", identity.getExecutionId(), "attemptNo", identity.getAttemptNo(),
+                            "workerId", event.getWorkerId(), "reason", result.getRejectionCode());
+                }
                 if (event.getType() == TaskEvent.Type.FAILED && result.isApplied()
                         && "RETRY_WAIT".equals(result.getTask().getStatus())) {
                     admissionMetrics.businessFailureRetried();
@@ -251,6 +281,7 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                             identity.getAttemptNo(), identity.getFencingToken());
                 }
                 if (result.isApplied() && request.getType() != MessageType.TASK_STARTED) {
+                    binding.get().finish(identity.getTaskId(), identity.getFencingToken());
                     dispatch(store.runForTask(identity.getTaskId()));
                 }
                 return CompletableFuture.completedFuture(reportAck(identity,
@@ -524,6 +555,7 @@ public final class TaskService implements RpcHandler, AutoCloseable {
         public void run() {
             TaskData assigned = null;
             boolean sendInvoked = false;
+            AdaptiveLoad load = null;
             try {
                 if (!permitted.getAsBoolean() || !store.isScopeCurrent(scope)) {
                     return;
@@ -538,7 +570,8 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                 String workerId = task.getTargetWorkerId();
                 Connection connection;
                 if (admissionEnabled) {
-                    var decision = selection.selectForDispatch(config, workerId);
+                    var decision = selection.selectForDispatch(config, workerId, telemetry.experiment(),
+                            dispatchRun.getId());
                     if (decision.getOutcome() == WorkerSelectionService.Outcome.NO_ELIGIBLE_WORKER) {
                         routingFailed("No eligible Worker");
                         return;
@@ -555,11 +588,24 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                         return;
                     }
                     var selectedWorker = decision.getWorker();
+                    boolean adaptive = workerId == null
+                            && DispatchOptions.ADAPTIVE.equals(config.getDispatch().getLoadBalanceType());
+                    if (adaptive) {
+                        if (!prefetchEnabled) {
+                            load = selectedWorker.adaptiveLoad();
+                            load.begin();
+                        }
+                        telemetry.increment(Count.ADAPTIVE_SELECTION_COUNT);
+                    }
                     workerId = selectedWorker.getRegistration().getWorkerId();
                     connection = selection.connectionForAdmission(selectedWorker).orElse(null);
                     if (connection == null) {
                         defer(task, scope, DelayReason.CAPACITY_SNAPSHOT_UNAVAILABLE);
                         return;
+                    }
+                    if (prefetchEnabled) {
+                        // The live registration check already reserved exactly one slot.
+                        load = selectedWorker.adaptiveLoad();
                     }
                 } else {
                     WorkerRegistry.RegisteredWorker selectedWorker = null;
@@ -570,6 +616,11 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                             return;
                         }
                         selectedWorker = selected.get();
+                        if (DispatchOptions.ADAPTIVE.equals(config.getDispatch().getLoadBalanceType())) {
+                            load = selectedWorker.adaptiveLoad();
+                            load.begin();
+                            telemetry.increment(Count.ADAPTIVE_SELECTION_COUNT);
+                        }
                         workerId = selectedWorker.getRegistration().getWorkerId();
                     }
                     connection = selectedWorker != null
@@ -606,8 +657,15 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                         Duration.between(attempt.getDispatchedTime(), attempt.getLeaseExpireAt()).toMillis(),
                         attempt.getLeaseExpireAt());
                 // Once this boundary is crossed, an exception is not proof that nothing was sent.
+                if (load != null) {
+                    load.sending(payload.getTaskId(), payload.getFencingToken());
+                }
                 sendInvoked = true;
+                long sent = telemetry.enabled() ? System.nanoTime() : 0;
                 var request = connection.request(MessageType.DISPATCH_TASK, payload, requestTimeout);
+                if (telemetry != Telemetry.OFF) {
+                    store.observations().dispatch(dispatchRun.getId(), assigned, scope, sent);
+                }
                 DispatchAck response;
                 try {
                     response = (DispatchAck) request.get(requestTimeout.toMillis() + 1000, TimeUnit.MILLISECONDS)
@@ -620,6 +678,13 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                             clock.instant(), "Dispatch response identity mismatch").withScope(scope));
                     return;
                 }
+                if (!response.isAccepted() && load != null) {
+                    load.finish(payload.getTaskId(), payload.getFencingToken());
+                }
+                if (response.isAccepted() && telemetry.enabled()) {
+                    telemetry.record(Latency.DISPATCH, System.nanoTime() - sent);
+                    telemetry.increment(Count.ATTEMPT_DISPATCHED);
+                }
                 if (response.getRejectionCode() == DispatchAck.RejectionCode.QUEUE_FULL_BEFORE_START) {
                     boolean current = admissionEnabled
                             ? workers.recordCapacityRejection(connection, workerId, delaySettings.minimumDelayNanos())
@@ -630,7 +695,7 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                     if (admissionEnabled) {
                         if (current) {
                             admissionMetrics.capacityTransition(store.applyTaskEvent(
-                                    TaskEvent.workerCapacityRejected(assigned, delaySettings.nextDelay()).withScope(scope)));
+                                    TaskEvent.workerCapacityRejected(assigned, capacityDelay(assigned)).withScope(scope)));
                         } else {
                             store.applyTaskEvent(TaskEvent.local(TaskEvent.Type.DISPATCH_UNKNOWN, assigned, workerId,
                                     clock.instant(), "Queue rejection from a superseded binding").withScope(scope));
@@ -657,6 +722,9 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                 System.getLogger(TaskService.class.getName()).log(System.Logger.Level.WARNING,
                         "Task dispatch did not complete: " + task.getId(), failure);
             } finally {
+                if (load != null && !sendInvoked) {
+                    load.abort();
+                }
                 finished();
             }
         }

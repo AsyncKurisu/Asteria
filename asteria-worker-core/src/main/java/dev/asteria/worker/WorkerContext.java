@@ -1,5 +1,6 @@
 package dev.asteria.worker;
 
+import dev.asteria.common.metrics.Telemetry;
 import dev.asteria.common.thread.NamedThreads;
 
 import java.util.Objects;
@@ -11,12 +12,18 @@ import java.util.concurrent.atomic.LongAdder;
 
 /** Owns the one bounded execution pool shared by all connections of a Worker. */
 public final class WorkerContext implements AutoCloseable {
+    final Telemetry telemetry;
     private final ExecutorRegistry executors;
     private final ThreadPoolExecutor pool;
     private final int queueCapacity;
     private final LongAdder capacityRejections = new LongAdder();
 
     public WorkerContext(ExecutorRegistry executors, int maxConcurrency, int queueCapacity) {
+        this(executors, maxConcurrency, queueCapacity, Telemetry.OFF);
+    }
+
+    public WorkerContext(ExecutorRegistry executors, int maxConcurrency, int queueCapacity, Telemetry telemetry) {
+        this.telemetry = Objects.requireNonNull(telemetry);
         this.executors = Objects.requireNonNull(executors);
         if (maxConcurrency <= 0 || queueCapacity < 0) {
             throw new IllegalArgumentException("Concurrency must be positive and queue capacity nonnegative");
@@ -31,6 +38,10 @@ public final class WorkerContext implements AutoCloseable {
                     capacityRejections.increment();
                     throw new QueueFullException();
                 });
+        telemetry.gauge("worker.running.tasks", pool::getActiveCount);
+        telemetry.gauge("worker.queue.length", () -> pool.getQueue().size());
+        telemetry.gauge("worker.queue.capacity", this::getQueueCapacity);
+        telemetry.counter("worker.reject.count", capacityRejections);
     }
 
     public ExecutorRegistry getExecutors() {

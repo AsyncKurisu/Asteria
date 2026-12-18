@@ -59,15 +59,20 @@ public final class JvmPause implements AutoCloseable {
 
     /** Arms an all-thread method-entry barrier, without changing the child production application. */
     public synchronized void breakAtMethod(String className, String methodName) {
+        breakAtMethod(className, methodName, null);
+    }
+
+    /** Match a JVM descriptor when the child has multiple overloads of a method. */
+    public synchronized void breakAtMethod(String className, String methodName, String descriptor) {
         if (breakpoint != null || closed) {
             throw new IllegalStateException("Breakpoint already armed or debugger closed");
         }
-        breakpoint = methodBreakpoint(className, methodName, EventRequest.SUSPEND_ALL);
+        breakpoint = methodBreakpoint(className, methodName, descriptor, EventRequest.SUSPEND_ALL);
     }
 
     /** Holds independent activation threads while another thread reaches the committed-claim barrier. */
     public synchronized void holdMethod(String className, String methodName) {
-        heldMethods.add(methodBreakpoint(className, methodName, EventRequest.SUSPEND_EVENT_THREAD));
+        heldMethods.add(methodBreakpoint(className, methodName, null, EventRequest.SUSPEND_EVENT_THREAD));
     }
 
     /** Acknowledges a held method entry without suspending independent child threads. */
@@ -102,11 +107,12 @@ public final class JvmPause implements AutoCloseable {
         throw new AssertionError("Child did not enter held " + methodName + " within " + timeout);
     }
 
-    private BreakpointRequest methodBreakpoint(String className, String methodName, int policy) {
+    private BreakpointRequest methodBreakpoint(String className, String methodName, String descriptor, int policy) {
         var type = vm.classesByName(className).stream().findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Child class is not loaded: " + className));
-        var method = type.methodsByName(methodName).stream().findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("No child method: " + methodName));
+        var methods = descriptor == null ? type.methodsByName(methodName) : type.methodsByName(methodName, descriptor);
+        var method = methods.stream().findFirst().orElseThrow(() -> new IllegalArgumentException(
+                "No child method: " + className + "." + methodName + (descriptor == null ? "" : descriptor)));
         BreakpointRequest request = vm.eventRequestManager().createBreakpointRequest(method.location());
         request.setSuspendPolicy(policy);
         request.enable();
@@ -140,7 +146,8 @@ public final class JvmPause implements AutoCloseable {
             }
             boolean found = false;
             for (var event : events) {
-                if (event instanceof BreakpointEvent entered && methodName.equals(entered.location().method().name())) {
+                if (event instanceof BreakpointEvent entered && entered.request().equals(breakpoint)
+                        && methodName.equals(entered.location().method().name())) {
                     if (argument < 0) {
                         found = true;
                     } else {

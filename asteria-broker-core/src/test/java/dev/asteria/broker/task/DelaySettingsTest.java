@@ -22,6 +22,20 @@ class DelaySettingsTest {
     }
 
     @Test
+    void graduatedDelayIncludesBothBoundsAndSaturatesWithinConfiguredRange() {
+        var settings = new DelaySettings(Duration.ofMillis(25), Duration.ofSeconds(1), Duration.ofMillis(40), 64);
+        var bounds = new int[][]{{25, 75}, {50, 150}, {100, 250}, {200, 500}, {250, 1000}};
+        for (int count = 0; count < bounds.length; count++) {
+            assertEquals(bounds[count][0], settings.graduatedDelay(count, bound -> 0).toMillis());
+            assertEquals(bounds[count][1], settings.graduatedDelay(count, bound -> bound - 1).toMillis());
+        }
+        assertEquals(1000, settings.graduatedDelay(Long.MAX_VALUE, bound -> bound - 1).toMillis());
+        var fixed = Duration.ofMillis(Long.MAX_VALUE);
+        var large = new DelaySettings(fixed, fixed, Duration.ofMillis(10), 1);
+        assertEquals(fixed, large.graduatedDelay(3, bound -> bound - 1));
+    }
+
+    @Test
     void seededIntervalsRepeatWithinBounds() {
         DelaySettings settings = DelaySettings.defaults();
         var first = new Random(19);
