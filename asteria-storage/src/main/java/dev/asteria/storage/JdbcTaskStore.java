@@ -709,9 +709,15 @@ public final class JdbcTaskStore {
                 }
             }
             TaskAttempt persisted = next.getCurrentAttemptNo() == 0 ? null : nextAttempt;
-            if (persisted != null && (allocating || recovering || effective.getNow().getNano() % 1_000_000 != 0)) {
-                // Allocation adds the authorizing epoch. MySQL stores timestamps at millisecond resolution.
+            if (persisted != null && recovering) {
+                // Recovery writes only a subset of columns and uses the database revocation time.
                 persisted = attempts.find(next.getId(), next.getCurrentAttemptNo()).orElseThrow();
+            } else if (persisted != null && nextAttempt != previousAttempt) {
+                Long epoch = persisted.getAuthorizingBucketEpoch();
+                if (next.getCurrentAttemptNo() != previous.getCurrentAttemptNo()) {
+                    epoch = scope.getEpoch();
+                }
+                persisted = persisted.storedSnapshot(epoch);
             }
             writeGuard().beforeCommit(scope, manual);
             return new TaskTransitionResult(result.getDisposition(), next, persisted,
@@ -849,6 +855,13 @@ public final class JdbcTaskStore {
         return databaseTime();
     }
 
+    /** A negative check is advisory for one tick. Positive pages still check scope and DB time. */
+    public java.util.Optional<Instant> delayedScanCutoff() {
+        return jdbc.query("SELECT " + DATABASE_NOW_MS + " FROM ast_tasks WHERE status='DELAYED' "
+                        + "AND next_dispatch_at_ms<=" + DATABASE_NOW_MS + " LIMIT 1",
+                (rs, index) -> Instant.ofEpochMilli(rs.getLong(1))).stream().findFirst();
+    }
+
     /** Returns retry candidates without mutating their captured versions. */
     public List<TaskData> dueRetryTasks(Instant now, int limit) {
         return dueRetryTaskCandidates(now, limit).stream().map(ScopedTaskCandidate::getTask).toList();
@@ -941,7 +954,8 @@ public final class JdbcTaskStore {
         long nowMillis = now.toEpochMilli();
         return afterTaskId == null
                 ? readScopedTasks(eligible + " ORDER BY t.id LIMIT ?", nowMillis, limit)
-                : readScopedTasks(eligible + " AND t.id>? ORDER BY t.id LIMIT ?", nowMillis, afterTaskId, limit);
+                : readTaskPage(" IGNORE INDEX (PRIMARY)", eligible + " AND t.id>? ORDER BY t.id LIMIT ?",
+                        nowMillis, afterTaskId, limit);
     }
 
     /** Pages retries due at the start of this rotation, including candidates outside the current local grant view. */
@@ -1010,6 +1024,12 @@ public final class JdbcTaskStore {
     }
 
     private List<ScopedTaskCandidate> readScopedTasks(String predicate, Object... args) {
+        return readTaskPage("", predicate, args);
+    }
+
+    // Avoid scanning a long historical PK suffix on READY continuation pages. Keep the job_id
+    // access path available if MySQL starts from the owner instead of the Task status index.
+    private List<ScopedTaskCandidate> readTaskPage(String indexHint, String predicate, Object... args) {
         if (session == null) {
             return List.of();
         }
@@ -1018,7 +1038,7 @@ public final class JdbcTaskStore {
         parameters[1] = session.getInstanceId();
         System.arraycopy(args, 0, parameters, 2, args.length);
         var candidates = jdbc.query("SELECT t.*,r.bucket_id AS scope_bucket,b.epoch AS scope_epoch "
-                + "FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id JOIN ast_runs r ON r.id=j.run_id "
+                + "FROM ast_tasks t" + indexHint + " JOIN ast_jobs j ON j.id=t.job_id JOIN ast_runs r ON r.id=j.run_id "
                 + "JOIN ast_buckets b ON b.id=r.bucket_id WHERE r.broker_id=? AND b.owner_broker_id=r.broker_id "
                 + "AND b.owner_instance_id=? AND r.owner_epoch=b.epoch AND b.state IN ('ACTIVE','DRAINING') "
                 + "AND b.lease_expire_at_ms>CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED) AND " + predicate,
@@ -1265,26 +1285,24 @@ public final class JdbcTaskStore {
     }
 
     private LockedTask lockScopedTask(String id, BucketWriteScope scope, boolean manual) {
-        List<String[]> rows = jdbc.query("SELECT r.id,j.id,r.broker_id,r.owner_epoch,r.bucket_id "
-                        + "FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id "
-                        + "JOIN ast_runs r ON r.id=j.run_id WHERE t.id=?",
-                (rs, row) -> new String[] {rs.getString(1), rs.getString(2), rs.getString(3),
-                        rs.getString(4), rs.getString(5)}, id);
+        // Only Run is locked by this read. The immutable links locate it without acquiring
+        // Task or Job locks before their parent. Validate both links again under child locks.
+        List<String[]> rows = jdbc.query("""
+                SELECT r.id,j.id,r.broker_id,r.owner_epoch,r.status,r.workflow_id
+                FROM ast_tasks t JOIN ast_jobs j ON j.id=t.job_id JOIN ast_runs r ON r.id=j.run_id
+                WHERE t.id=? AND r.bucket_id=? FOR UPDATE OF r
+                """, (rs, index) -> new String[] {rs.getString(1), rs.getString(2), rs.getString(3),
+                        rs.getString(4), rs.getString(5), rs.getString(6)}, id, scope.getBucketId());
         if (rows.isEmpty()) {
+            if (Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM ast_tasks t "
+                    + "JOIN ast_jobs j ON j.id=t.job_id JOIN ast_runs r ON r.id=j.run_id "
+                    + "WHERE t.id=? AND r.bucket_id<>?)", Boolean.class, id, scope.getBucketId()))) {
+                throw new BrokerFencedException("Task belongs to another Bucket");
+            }
             return null;
         }
         String[] row = rows.get(0);
-        if (Integer.parseInt(row[4]) != scope.getBucketId()) {
-            throw new BrokerFencedException("Task belongs to another Bucket");
-        }
-        List<String[]> locked = jdbc.query("SELECT broker_id,owner_epoch,status,workflow_id "
-                        + "FROM ast_runs WHERE id=? FOR UPDATE",
-                (rs, index) -> new String[] {rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)}, row[0]);
-        if (locked.isEmpty()) {
-            return null;
-        }
-        if (!manual && (!brokerId.equals(locked.get(0)[0])
-                || !Long.toString(scope.getEpoch()).equals(locked.get(0)[1]))) {
+        if (!manual && (!brokerId.equals(row[2]) || !Long.toString(scope.getEpoch()).equals(row[3]))) {
             throw new BrokerFencedException("Run is not bound to the captured Bucket grant");
         }
         List<Boolean> manualRetries = jdbc.query("""
@@ -1295,8 +1313,8 @@ public final class JdbcTaskStore {
             return null;
         }
         return jdbc.query("SELECT * FROM ast_tasks WHERE id=? AND job_id=? FOR UPDATE",
-                (rs, index) -> new LockedTask(row[0], mapTask(rs), locked.get(0)[2],
-                        locked.get(0)[3] != null, manualRetries.get(0)), id, row[1])
+                (rs, index) -> new LockedTask(row[0], mapTask(rs), row[4],
+                        row[5] != null, manualRetries.get(0)), id, row[1])
                 .stream().findFirst().orElse(null);
     }
 

@@ -74,7 +74,11 @@ final class DelayScanner implements AutoCloseable {
             }
         }
         if (cursor == null) {
-            dueThrough = store.databaseObservationTime();
+            var cutoff = store.delayedScanCutoff();
+            if (cutoff.isEmpty()) {
+                return;
+            }
+            dueThrough = cutoff.get();
         }
         // Read one lookahead row to distinguish an exhausted page from a paused cursor.
         int page = Math.min(settings.batchSize(), budget + 1);

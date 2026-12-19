@@ -11,6 +11,9 @@ public final class BrokerIdentityLock implements AutoCloseable {
     private final Connection connection;
     private final String name;
     private boolean closed;
+    private final java.util.concurrent.atomic.AtomicLong requested = new java.util.concurrent.atomic.AtomicLong();
+    private long answered;
+    private boolean valid;
 
     public BrokerIdentityLock(DataSource source, String brokerId) {
         JdbcBucketStore.validateId(brokerId);
@@ -44,10 +47,24 @@ public final class BrokerIdentityLock implements AutoCloseable {
     }
 
     /** Checks session ownership without waiting for lock acquisition. */
-    public synchronized boolean isValid() {
-        if (closed) {
-            return false;
+    public boolean isValid() {
+        long ticket = requested.incrementAndGet();
+        synchronized (this) {
+            if (closed) {
+                return false;
+            }
+            if (ticket > answered) {
+                // Only callers already waiting BEFORE this query may share its answer. A request
+                // arriving during the round trip (including a pre-commit check) needs a new probe.
+                long batch = requested.get();
+                valid = probe();
+                answered = batch;
+            }
+            return valid;
         }
+    }
+
+    private boolean probe() {
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT IS_USED_LOCK(?) = CONNECTION_ID()")) {
             statement.setQueryTimeout(2);

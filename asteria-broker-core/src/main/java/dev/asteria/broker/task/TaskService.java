@@ -174,7 +174,8 @@ public final class TaskService implements RpcHandler, AutoCloseable {
     }
 
     private void enqueue(RunData run, TaskData task, BucketWriteScope scope) {
-        if (!permitted.getAsBoolean() || !store.isScopeCurrent(scope) || !queuedTasks.add(task.getId())) {
+        if (queuedTasks.contains(task.getId()) || !permitted.getAsBoolean()
+                || !store.isScopeCurrent(scope) || !queuedTasks.add(task.getId())) {
             return;
         }
         Dispatch operation = new Dispatch(run, task, scope);
@@ -406,7 +407,7 @@ public final class TaskService implements RpcHandler, AutoCloseable {
     }
 
     private void maintain() {
-        if (!permitted.getAsBoolean() || !store.hasMaintenanceWork()) {
+        if (!store.hasMaintenanceWork() || !permitted.getAsBoolean()) {
             return;
         }
         Instant now = clock.instant();

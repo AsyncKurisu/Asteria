@@ -671,7 +671,72 @@ class RebalanceHandoffIT {
         }
     }
 
+    @Test
+    void grantSwitchBetweenBucketAndIntentSnapshots() throws Exception {
+        try (Fixture fixture = new Fixture(true)) {
+            RebalanceIntent first = fixture.started();
+            assertEquals(21, fixture.control.intents().size());
+            completeDuringRefresh(fixture, first);
+            assertTrue(fixture.control.refreshPlan(fixture.a, 1, Duration.ofSeconds(30)));
+            assertEquals(21, fixture.control.intents().size());
+            assertEquals(20, fixture.count("SELECT COUNT(*) FROM ast_rebalance_intents WHERE status='QUEUED'"));
+        }
+    }
+
+    @Test
+    void consecutiveSnapshotRacesDoNotPreventLaterReservationsOrReplanning() throws Exception {
+        try (Fixture fixture = new Fixture(true)) {
+            fixture.plan();
+            fixture.reserve();
+            RebalanceIntent first = fixture.ownReady();
+            fixture.process(ignored -> false);
+            completeDuringRefresh(fixture, first);
+            fixture.schema.jdbc.update("UPDATE ast_rebalance_control SET next_batch_at_ms=0");
+            fixture.reserve();
+            RebalanceIntent second = fixture.ownReady();
+            fixture.process(ignored -> false);
+            assertEquals("DRAINING", fixture.intent(second.getId()).getStatus());
+            completeDuringRefresh(fixture, second);
+            assertTrue(fixture.control.refreshPlan(fixture.a, 1, Duration.ofSeconds(30)));
+            assertEquals(21, fixture.control.intents().size());
+            assertEquals(2, fixture.count("SELECT COUNT(*) FROM ast_rebalance_intents WHERE status='COMPLETED'"));
+            // A fresh membership requires a new layout even with completed history.
+            try (BrokerSession fourth = fixture.buckets.openSession("d", "http://d")) {
+                fixture.control.setReady(fourth, true);
+                fixture.plan();
+                assertTrue(fixture.control.intents().stream().anyMatch(intent ->
+                        "QUEUED".equals(intent.getStatus()) && "d".equals(intent.getTargetBrokerId())));
+            }
+        }
+    }
+
+    private void completeDuringRefresh(Fixture fixture, RebalanceIntent intent) throws Exception {
+        CountDownLatch paused = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        fixture.barrier.armBeforeIntentRead(paused, resume);
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var refresh = executor.submit(() -> fixture.control.refreshPlan(fixture.a, 1, Duration.ofSeconds(30)));
+            assertTrue(paused.await(10, TimeUnit.SECONDS));
+            fixture.buckets.advanceTransfers(fixture.a, Instant.now(), ignored -> true, fixture.authorization);
+            RebalanceIntent completed = fixture.intent(intent.getId());
+            assertEquals("COMPLETED", completed.getStatus());
+            assertEquals("COMPLETED", fixture.buckets.getTransfer(completed.getTransferId()).getStatus());
+            BucketData bucket = fixture.buckets.getBucket(intent.getBucketId());
+            assertEquals("c", bucket.getOwnerBrokerId());
+            assertEquals(intent.getSourceEpoch() + 1, bucket.getEpoch());
+            resume.countDown();
+            assertTrue(refresh.get(10, TimeUnit.SECONDS));
+            assertEquals(21, fixture.control.intents().size(), "Old owner must not consume a retention slot");
+        } finally {
+            resume.countDown();
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
     private static final class SnapshotBarrierDataSource extends DelegatingDataSource {
+        private volatile boolean beforeIntentRead;
         private volatile CountDownLatch snapshotRead;
         private volatile CountDownLatch resume;
         private volatile CountDownLatch transferReached;
@@ -684,6 +749,11 @@ class RebalanceHandoffIT {
         private void arm(CountDownLatch snapshotRead, CountDownLatch resume) {
             this.resume = resume;
             this.snapshotRead = snapshotRead;
+        }
+
+        private void armBeforeIntentRead(CountDownLatch paused, CountDownLatch resume) {
+            arm(paused, resume);
+            beforeIntentRead = true;
         }
 
         private void armTransfer(CountDownLatch transferReached, CountDownLatch transferResume) {
@@ -717,6 +787,14 @@ class RebalanceHandoffIT {
                             PreparedStatement statement = (PreparedStatement) result;
                             return Proxy.newProxyInstance(PreparedStatement.class.getClassLoader(), new Class<?>[]{PreparedStatement.class},
                                     (p, m, a) -> {
+                                        if (beforeIntentRead && "executeQuery".equals(m.getName())) {
+                                            beforeIntentRead = false;
+                                            snapshotRead.countDown();
+                                            if (!resume.await(10, TimeUnit.SECONDS)) {
+                                                throw new SQLException("Intent observation barrier timed out");
+                                            }
+                                            return invoke(statement, m, a);
+                                        }
                                         Object value = invoke(statement, m, a);
                                         if ("executeQuery".equals(m.getName())) {
                                             ResultSet rows = (ResultSet) value;

@@ -308,13 +308,19 @@ public final class JdbcRebalanceStore {
         // Previous layouts' terminal history cannot affect this layout's retry periods.
         List<RebalanceIntent> relevant = jdbc.query("SELECT * FROM ast_rebalance_intents "
                 + "WHERE active_bucket_id IS NOT NULL OR layout_key=? ORDER BY bucket_id,created_at_ms,id", this::intent, layoutKey);
+        // Handoff commits owner, epoch and COMPLETED together. Under READ COMMITTED
+        // the two reads can straddle that commit. Defer the whole plan before any
+        // cancellations or quota calculations. The next refresh sees the new grant.
+        for (RebalanceIntent intent : relevant) {
+            if ("COMPLETED".equals(intent.getStatus()) && sameSourceGrant(buckets.get(intent.getBucketId()), intent)) {
+                return;
+            }
+        }
         for (RebalanceIntent intent : relevant) {
             Map<String, Object> bucket = buckets.get(intent.getBucketId());
             Member sourceMember = memberById.get(intent.getSourceBrokerId());
             Member target = memberById.get(intent.getTargetBrokerId());
-            boolean sameSource = bucket != null && Objects.equals(bucket.get("owner_broker_id"), intent.getSourceBrokerId())
-                    && Objects.equals(bucket.get("owner_instance_id"), intent.getSourceInstanceId())
-                    && number(bucket, "epoch") == intent.getSourceEpoch();
+            boolean sameSource = sameSourceGrant(bucket, intent);
             boolean valid = layoutKey.equals(intent.getLayoutKey()) && sameSource
                     && validSourceGrant(bucket, sourceMember, now) && coherentPendingState(intent, bucket, transfers)
                     && target != null
@@ -394,6 +400,12 @@ public final class JdbcRebalanceStore {
             throw new BrokerFencedException("Broker Session is no longer current");
         }
         return members.get(0);
+    }
+
+    private static boolean sameSourceGrant(Map<String, Object> bucket, RebalanceIntent intent) {
+        return bucket != null && Objects.equals(bucket.get("owner_broker_id"), intent.getSourceBrokerId())
+                && Objects.equals(bucket.get("owner_instance_id"), intent.getSourceInstanceId())
+                && number(bucket, "epoch") == intent.getSourceEpoch();
     }
 
     private boolean validSourceGrant(Map<String, Object> bucket, Member member, long now) {

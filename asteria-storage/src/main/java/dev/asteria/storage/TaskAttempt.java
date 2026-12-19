@@ -114,6 +114,18 @@ public final class TaskAttempt {
         this.authorizingBucketEpoch = authorizingBucketEpoch;
     }
 
+    /** Mirrors the millisecond columns and insertion-only epoch after a successful write. */
+    TaskAttempt storedSnapshot(Long epoch) {
+        return new TaskAttempt(id, taskId, attemptNo, workerId, status, millis(dispatchedTime),
+                millis(startedTime), millis(finishedTime), result, errorCode, errorMessage, errorStackTrace,
+                millis(cancelRequestedAt), millis(createdTime), millis(updatedTime), fencingToken,
+                millis(leaseExpireAt), leaseRenewSeq, epoch);
+    }
+
+    private static Instant millis(Instant time) {
+        return time == null ? null : Instant.ofEpochMilli(time.toEpochMilli());
+    }
+
     public String getId() {
         return id;
     }

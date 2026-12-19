@@ -43,6 +43,25 @@ class TaskAttemptTest {
         assertNotNull(json.get("updatedTime"));
     }
 
+    @Test
+    void storedAttemptRetainsIdentityAndLeaseWithDatabaseTimestampPrecision() {
+        Instant t = now.plusNanos(999_999);
+        var current = new TaskAttempt("a", "t", 2, "worker", AttemptStatus.SUCCESS,
+                now, t, t.plusSeconds(1), "result", null, null, null, null, now, t.plusSeconds(1),
+                7L, now.plusSeconds(30), 4L);
+        TaskAttempt stored = current.storedSnapshot(8L);
+        assertEquals(now, stored.getStartedTime());
+        assertEquals(now.plusSeconds(1), stored.getFinishedTime());
+        assertEquals(stored.getFinishedTime(), stored.getUpdatedTime());
+        assertEquals("a", stored.getId());
+        assertEquals("result", stored.getResult());
+        assertEquals(8L, stored.getAuthorizingBucketEpoch());
+        assertEquals(4L, stored.getLeaseRenewSeq());
+        assertEquals(7L, stored.getFencingToken());
+        assertEquals(now.plusSeconds(30), stored.getLeaseExpireAt());
+        assertNull(current.getAuthorizingBucketEpoch());
+    }
+
     private TaskAttempt attempt(int number, String worker, AttemptStatus status, Instant finished) {
         return new TaskAttempt(UUID.randomUUID().toString(), "task", number, worker, status,
                 now, null, finished, null, null, null, null, null, now, now);

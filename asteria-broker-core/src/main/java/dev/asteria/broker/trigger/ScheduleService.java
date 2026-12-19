@@ -20,6 +20,8 @@ public final class ScheduleService implements AutoCloseable {
     private static final Duration LOAD_WINDOW = Duration.ofSeconds(10);
     private static final int MAX_OCCURRENCES_PER_SCHEDULE = 256;
     private static final int CLAIM_LIMIT = 64;
+    // Only the hint horizon changes. claimWindow always limits claims to the current instant.
+    private static final long IDLE_POLL_MS = 400;
 
     private final JdbcTaskStore store;
     private final TaskService tasks;
@@ -90,7 +92,7 @@ public final class ScheduleService implements AutoCloseable {
         Instant now = clock.instant();
         int count = wake == null
                 ? store.claimDueOccurrences(now, CLAIM_LIMIT, tasks::broadcastTargets, tasks::dispatch).size()
-                : store.claimWindow(now, now.plusMillis(100), CLAIM_LIMIT, tasks::broadcastTargets, tasks::dispatch,
+                : store.claimWindow(now, now.plusMillis(IDLE_POLL_MS), CLAIM_LIMIT, tasks::broadcastTargets, tasks::dispatch,
                         fire -> wake.set(fire.toEpochMilli()), claims).size();
         if (trace != null) {
             trace.emit("scan", start, System.nanoTime() - start, count);
@@ -114,12 +116,15 @@ public final class ScheduleService implements AutoCloseable {
         scannerThread = Thread.currentThread();
         var wake = new java.util.concurrent.atomic.AtomicLong();
         try {
-            dispatchDue(wake);
+            if (dispatchDue(wake) > 0 && wake.get() == 0) {
+                // A full page can hide more work. Recheck promptly even without a future hint.
+                wake.set(clock.millis() + 100);
+            }
         } catch (RuntimeException failure) {
             System.getLogger(ScheduleService.class.getName()).log(System.Logger.Level.ERROR,
                     "Schedule scan failed", failure);
         } finally {
-            long delay = wake.get() == 0 ? 100 : Math.min(100, Math.max(1, wake.get() - clock.millis()));
+            long delay = wake.get() == 0 ? IDLE_POLL_MS : Math.min(IDLE_POLL_MS, Math.max(1, wake.get() - clock.millis()));
             try {
                 scanner.schedule(this::scanSafely, delay, TimeUnit.MILLISECONDS);
             } catch (java.util.concurrent.RejectedExecutionException stopped) {
