@@ -312,6 +312,71 @@ public final class JdbcBucketOwnershipRepository implements BucketOwnershipRepos
         return result;
     }
 
+    @Override
+    public Map<Integer, BucketOwnershipResult> renewActive(List<BucketWriteScope> scopes, BrokerSession session) {
+        if (scopes.isEmpty() || scopes.size() > 8 || !session.belongsTo(source)) {
+            throw new IllegalArgumentException("Expected 1..8 local Bucket scopes");
+        }
+        Map<Integer, Long> epochs = new java.util.TreeMap<>();
+        for (BucketWriteScope scope : scopes) {
+            validateId(scope.getBucketId());
+            validateEpoch(scope.getEpoch());
+            if (!session.getBrokerId().equals(scope.getBrokerId())
+                    || !session.getInstanceId().equals(scope.getInstanceId())
+                    || epochs.put(scope.getBucketId(), scope.getEpoch()) != null) {
+                throw new IllegalArgumentException("Foreign or duplicate grant");
+            }
+        }
+        if (!session.isValid()) {
+            return Map.of();
+        }
+        return transactions.execute(status -> {
+            var members = jdbc.query("SELECT 1 FROM ast_brokers WHERE id=? AND instance_id=? AND status='ONLINE' FOR SHARE",
+                    (row, index) -> row.getInt(1), session.getBrokerId(), session.getInstanceId());
+            if (members.isEmpty()) {
+                return Map.of();
+            }
+            // Never queue behind a hot Bucket while holding an unrelated lease row.
+            String sql = "SELECT * FROM ast_buckets WHERE id IN ("
+                    + String.join(",", java.util.Collections.nCopies(epochs.size(), "?")) + ") ORDER BY id";
+            List<BucketData> rows = jdbc.query(sql + " FOR UPDATE SKIP LOCKED", this::mapBucket, epochs.keySet().toArray());
+            if (!session.isValid()) {
+                return Map.of();
+            }
+            long now = databaseNow();
+            Map<Integer, Long> renewed = new java.util.HashMap<>();
+            for (BucketData row : rows) {
+                if ("ACTIVE".equals(row.getState()) && owned(row, session, epochs.get(row.getId()), now)) {
+                    long expiry = Math.max(row.getLeaseExpireAt().toEpochMilli(), Math.addExact(now, durationMillis));
+                    if (update(row, session.getBrokerId(), session.getInstanceId(), row.getEpoch(), "ACTIVE", expiry, true) == 1) {
+                        renewed.put(row.getId(), expiry);
+                    }
+                }
+            }
+            if (renewed.isEmpty()) {
+                return Map.of();
+            }
+            List<BucketData> confirmed = jdbc.query(sql, this::mapBucket, epochs.keySet().toArray());
+            long end = databaseNow();
+            Map<Integer, BucketOwnershipResult> results = new java.util.HashMap<>();
+            for (BucketData row : confirmed) {
+                if (Objects.equals(renewed.get(row.getId()), row.getLeaseExpireAt().toEpochMilli())
+                        && "ACTIVE".equals(row.getState()) && owned(row, session, epochs.get(row.getId()), end)) {
+                    results.put(row.getId(), new BucketOwnershipResult(true, row, null, Instant.ofEpochMilli(end)));
+                }
+            }
+            if (results.size() != renewed.size() || !session.isValid()) {
+                status.setRollbackOnly();
+                return Map.of();
+            }
+            if (telemetry.enabled()) {
+                renewed.keySet().forEach(id -> CommittedObservation.register(
+                        () -> telemetry.increment(Telemetry.Count.BUCKET_LEASE_RENEW_SUCCESS)));
+            }
+            return results;
+        });
+    }
+
     private void renewalFailed(int id, long epoch) {
         telemetry.increment(Telemetry.Count.BUCKET_LEASE_RENEW_FAILURE);
         if (telemetry.logging()) {

@@ -15,6 +15,42 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class JdbcBucketOwnershipRepositoryIT {
     @Test
+    void batchRenewalSkipsLockedExpiredAndStaleGrantsWithoutExtendingThem() throws Exception {
+        try (Schema schema = new Schema(); BrokerSession a = schema.store.openSession("a", "a");
+             var lock = schema.source.getConnection()) {
+            var scopes = new java.util.ArrayList<BucketWriteScope>();
+            for (int id : java.util.List.of(0, 2, 4, 6, 8)) {
+                var result = schema.repo.bindInitialOwnership(schema.repo.getOwnership(id), a);
+                assertTrue(result.isApplied());
+                var scope = new BucketWriteScope(id, "a", a.getInstanceId(), result.getOwnership().getEpoch());
+                assertTrue(schema.repo.activate(scope, a).isApplied());
+                scopes.add(scope);
+            }
+            schema.expire(2);
+            schema.jdbc.update("UPDATE ast_buckets SET epoch=epoch+1 WHERE id=4");
+            var expired = schema.repo.getOwnership(2);
+            var stale = schema.repo.getOwnership(4);
+            var hot = schema.repo.getOwnership(6);
+            lock.setAutoCommit(false);
+            try (var st = lock.createStatement()) {
+                st.executeQuery("SELECT id FROM ast_buckets WHERE id=6 FOR UPDATE").close();
+                var renewed = schema.repo.renewActive(scopes, a);
+                assertEquals(java.util.Set.of(0, 8), renewed.keySet());
+                for (var result : renewed.values()) {
+                    assertTrue(result.isApplied());
+                    assertTrue(result.getDatabaseTime().isBefore(result.getOwnership().getLeaseExpireAt()));
+                    assertSnapshot(result.getOwnership(), schema.repo.getOwnership(result.getOwnership().getId()));
+                }
+            } finally {
+                lock.rollback();
+            }
+            assertSnapshot(expired, schema.repo.getOwnership(2));
+            assertSnapshot(stale, schema.repo.getOwnership(4));
+            assertSnapshot(hot, schema.repo.getOwnership(6));
+        }
+    }
+
+    @Test
     void restartRequiresExpiredLeaseAndEpochAdvancesOnEveryClaim() {
         try (Schema schema = new Schema(); BrokerSession b = schema.store.openSession("b", "b")) {
             BucketData initial = schema.repo.getOwnership(0);

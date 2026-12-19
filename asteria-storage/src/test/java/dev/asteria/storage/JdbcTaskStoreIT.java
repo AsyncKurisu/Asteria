@@ -220,6 +220,41 @@ class JdbcTaskStoreIT {
     }
 
     @Test
+    void lookAheadDoesNotClaimEarlyAndConcurrentOffersObserveCommittedRoots() {
+        Instant first = now.plusSeconds(1);
+        Instant second = first.plusSeconds(1);
+        String id = scheduled("FIXED_RATE", null, 1000L, first);
+        assertTrue(store.saveOccurrenceWindow(id, first, List.of(first, second), second.plusSeconds(1),
+                now, scheduleScope(id)));
+        var hint = new java.util.concurrent.atomic.AtomicReference<Instant>();
+        assertTrue(store.claimWindow(now, first, 10, null, run -> fail("early dispatch"),
+                hint::set, Runnable::run).isEmpty());
+        assertEquals(first, hint.get());
+        assertFalse(store.hasMaintenanceWork());
+        var offered = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var runs = store.claimWindow(second, second, 10, null, run -> {
+                assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager
+                        .isActualTransactionActive());
+                assertTrue(offered.add(run.getId()));
+                var route = store.routeForTask(run.getJobs().get(0).getTasks().get(0).getId());
+                assertEquals(run.getId(), route.getId());
+                assertTrue(run.getScope().sameGrant(route.getScope()));
+                assertFalse(route.isMultiTask());
+                assertEquals(Boolean.TRUE, jdbc.queryForObject(
+                        "SELECT schedule_feedback_consumed FROM ast_runs WHERE id=?", Boolean.class, run.getId()));
+            }, wake -> fail("nothing pending"), executor);
+            assertEquals(2, runs.size());
+            assertEquals(2, offered.size());
+            assertTrue(store.hasMaintenanceWork());
+            assertTrue(store.claimDueOccurrences(second, 10).isEmpty());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     void offersOnlyCommittedRunsBeforeClaimingTheNextOccurrence() {
         Instant first = now.plusSeconds(1);
         Instant second = first.plusSeconds(1);

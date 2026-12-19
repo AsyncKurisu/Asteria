@@ -34,6 +34,9 @@ public final class BucketLeaseManager implements BucketAuthorization, AutoClosea
         boolean sessionValid();
         BucketOwnershipResult acquire(BucketData expected);
         BucketOwnershipResult renew(BucketWriteScope scope);
+        default Map<Integer, BucketOwnershipResult> renewActive(List<BucketWriteScope> scopes) {
+            return Map.of();
+        }
         BucketOwnershipResult activate(BucketWriteScope scope);
         void recover(BucketWriteScope scope);
         default boolean isSessionGrant(BucketData bucket) {
@@ -82,6 +85,9 @@ public final class BucketLeaseManager implements BucketAuthorization, AutoClosea
             }
             public BucketOwnershipResult renew(BucketWriteScope scope) {
                 return repository.renew(scope.getBucketId(), session, scope.getEpoch());
+            }
+            public Map<Integer, BucketOwnershipResult> renewActive(List<BucketWriteScope> scopes) {
+                return repository.renewActive(scopes, session);
             }
             public BucketOwnershipResult activate(BucketWriteScope scope) {
                 return repository.activate(scope, session);
@@ -223,6 +229,7 @@ public final class BucketLeaseManager implements BucketAuthorization, AutoClosea
                 List<BucketData> buckets = operations.assignedBuckets();
                 refreshDelayNanos = refreshDelayNanos(buckets.size());
                 long now = nanoTime.getAsLong();
+                List<BucketData> stable = new ArrayList<>();
                 for (BucketData bucket : selectDueBuckets(buckets, now)) {
                     int id = bucket.getId();
                     Grant grant = grants.get(id);
@@ -232,6 +239,11 @@ public final class BucketLeaseManager implements BucketAuthorization, AutoClosea
                     boolean recoveryDue = grant != null && sameTuple(grant.scope, bucket) && !grant.ready
                             && now - recoveryDueAt >= 0;
                     if (renewalDue && inFlight.add(id)) {
+                        if (grant != null && grant.ready && grant.allowed && sameTuple(grant.scope, bucket)
+                                && "ACTIVE".equals(bucket.getState()) && !fenced.containsKey(id)) {
+                            stable.add(bucket);
+                            continue;
+                        }
                         submit(() -> {
                             try {
                                 processBucket(bucket);
@@ -247,6 +259,10 @@ public final class BucketLeaseManager implements BucketAuthorization, AutoClosea
                     } else if (!renewalDue && recoveryDue && reserveRecovery(id)) {
                         submit(() -> recoverReserved(id), () -> recoveringAny.set(false));
                     }
+                }
+                for (int i = 0; i < stable.size(); i += 8) {
+                    var group = List.copyOf(stable.subList(i, Math.min(i + 8, stable.size())));
+                    submit(() -> renewGroup(group), () -> group.forEach(bucket -> inFlight.remove(bucket.getId())));
                 }
             } catch (RuntimeException failure) {
                 grants.values().forEach(grant -> grant.allowed = false);
@@ -290,6 +306,36 @@ public final class BucketLeaseManager implements BucketAuthorization, AutoClosea
         }
     }
 
+    private void renewGroup(List<BucketData> group) {
+        Map<Integer, Grant> previous = new java.util.HashMap<>();
+        try {
+            if (!validSession()) {
+                return;
+            }
+            for (BucketData bucket : group) {
+                Grant grant = grants.get(bucket.getId());
+                if (grant != null && grant.ready && grant.allowed && sameTuple(grant.scope, bucket)
+                        && !fenced.containsKey(bucket.getId())) {
+                    previous.put(bucket.getId(), grant);
+                }
+            }
+            long begin = nanoTime.getAsLong();
+            var results = previous.size() < 2 ? Map.<Integer, BucketOwnershipResult>of()
+                    : operations.renewActive(previous.values().stream().map(g -> g.scope).toList());
+            results.forEach((id, result) -> confirmBucket(id, previous.get(id), begin, result));
+            for (BucketData bucket : group) {
+                if (!results.containsKey(bucket.getId())) {
+                    processBucket(bucket);
+                }
+            }
+        } catch (RuntimeException failure) {
+            previous.forEach((id, grant) -> isolate(id, grant.scope));
+            log("Bucket group renewal failed", failure);
+        } finally {
+            group.forEach(bucket -> inFlight.remove(bucket.getId()));
+        }
+    }
+
     void processBucket(BucketData bucket) {
         int id = bucket.getId();
         if (!validSession()) {
@@ -315,65 +361,69 @@ public final class BucketLeaseManager implements BucketAuthorization, AutoClosea
         long begin = nanoTime.getAsLong();
         try {
             BucketOwnershipResult result = previous == null ? operations.acquire(bucket) : operations.renew(previous.scope);
-            if (!result.isApplied()) {
-                if (previous != null) {
-                    fence(previous.scope);
-                    log("Bucket " + id + " fenced: " + result.getReason(), null);
-                }
-                return;
-            }
-            BucketData data = result.getOwnership();
-            BucketWriteScope scope = new BucketWriteScope(id, data.getOwnerBrokerId(), data.getOwnerInstanceId(), data.getEpoch());
-            if (data.getId() != id || !operations.isSessionGrant(data)) {
-                fence(previous == null ? scope : previous.scope);
-                log("Bucket " + id + " returned a different session grant", null);
-                return;
-            }
-            if (previous != null && !previous.scope.sameGrant(scope)) {
-                fence(previous.scope);
-                log("Bucket " + id + " grant changed", null);
-                return;
-            }
-            long budget = Duration.between(result.getDatabaseTime(), data.getLeaseExpireAt()).toNanos();
-            if (budget <= 0) {
-                fence(scope);
-                return;
-            }
-            long nextRenew = previous == null ? begin + intervalNanos : previous.nextRenew + intervalNanos;
-            if (begin - nextRenew >= 0) {
-                nextRenew = begin + intervalNanos;
-            }
-            Grant grant = new Grant(scope, begin + budget, nextRenew,
-                    previous != null && previous.ready, data.getState());
-            if (closed || sessionLost || fenced.containsKey(id)) {
-                return;
-            }
-            synchronized (grants) {
-                grants.compute(id, (key, current) -> {
-                    if (closed || sessionLost || fenced.containsKey(id)) {
-                        return current;
-                    }
-                    if (current != null && !current.scope.sameGrant(scope)) {
-                        return current;
-                    }
-                    if (current != null && current.ready) {
-                        return new Grant(scope, grant.deadline, grant.nextRenew, true, data.getState());
-                    }
-                    return grant;
-                });
-                if (grants.get(id) != null && grants.get(id).scope.sameGrant(scope)) {
-                    nextRecovery.putIfAbsent(id, begin);
-                }
-            }
-            log("Bucket " + id + " lease confirmed", null);
-            if (!started && previous == null) {
-                recover(id);
-            }
+            confirmBucket(id, previous, begin, result);
         } catch (RuntimeException failure) {
             if (previous != null) {
                 isolate(id, previous.scope);
             }
             log("Bucket " + id + " lease confirmation failed", failure);
+        }
+    }
+
+    private void confirmBucket(int id, Grant previous, long begin, BucketOwnershipResult result) {
+        if (!result.isApplied()) {
+            if (previous != null) {
+                fence(previous.scope);
+                log("Bucket " + id + " fenced: " + result.getReason(), null);
+            }
+            return;
+        }
+        BucketData data = result.getOwnership();
+        BucketWriteScope scope = new BucketWriteScope(id, data.getOwnerBrokerId(), data.getOwnerInstanceId(), data.getEpoch());
+        if (data.getId() != id || !operations.isSessionGrant(data)) {
+            fence(previous == null ? scope : previous.scope);
+            log("Bucket " + id + " returned a different session grant", null);
+            return;
+        }
+        if (previous != null && !previous.scope.sameGrant(scope)) {
+            fence(previous.scope);
+            log("Bucket " + id + " grant changed", null);
+            return;
+        }
+        long budget = Duration.between(result.getDatabaseTime(), data.getLeaseExpireAt()).toNanos();
+        if (budget <= 0) {
+            fence(scope);
+            return;
+        }
+        long nextRenew = previous == null ? begin + intervalNanos : previous.nextRenew + intervalNanos;
+        if (begin - nextRenew >= 0) {
+            nextRenew = begin + intervalNanos;
+        }
+        Grant grant = new Grant(scope, begin + budget, nextRenew,
+                previous != null && previous.ready, data.getState());
+        if (closed || sessionLost || fenced.containsKey(id)) {
+            return;
+        }
+        synchronized (grants) {
+            grants.compute(id, (key, current) -> {
+                if (closed || sessionLost || fenced.containsKey(id)) {
+                    return current;
+                }
+                if (current != null && !current.scope.sameGrant(scope)) {
+                    return current;
+                }
+                if (current != null && current.ready) {
+                    return new Grant(scope, grant.deadline, grant.nextRenew, true, data.getState());
+                }
+                return grant;
+            });
+            if (grants.get(id) != null && grants.get(id).scope.sameGrant(scope)) {
+                nextRecovery.putIfAbsent(id, begin);
+            }
+        }
+        log("Bucket " + id + " lease confirmed", null);
+        if (!started && previous == null) {
+            recover(id);
         }
     }
 
@@ -477,7 +527,11 @@ public final class BucketLeaseManager implements BucketAuthorization, AutoClosea
     }
 
     private boolean usable(Grant grant) {
-        return validSession() && !fenced.containsKey(grant.scope.getBucketId()) && grant.allowed
+        return validSession() && locallyUsable(grant);
+    }
+
+    private boolean locallyUsable(Grant grant) {
+        return !closed && !sessionLost && !fenced.containsKey(grant.scope.getBucketId()) && grant.allowed
                 && nanoTime.getAsLong() - grant.deadline < 0;
     }
 
@@ -499,8 +553,13 @@ public final class BucketLeaseManager implements BucketAuthorization, AutoClosea
 
     @Override
     public boolean isCurrent(BucketWriteScope scope) {
+        return validSession() && isLocallyCurrent(scope);
+    }
+
+    @Override
+    public boolean isLocallyCurrent(BucketWriteScope scope) {
         Grant grant = grants.get(scope.getBucketId());
-        return grant != null && grant.scope.sameGrant(scope) && usable(grant)
+        return grant != null && grant.scope.sameGrant(scope) && locallyUsable(grant)
                 && (grant.ready || scope.sameGrant(recoveryScope.get()));
     }
 

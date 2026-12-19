@@ -25,6 +25,9 @@ public final class ScheduleService implements AutoCloseable {
     private final TaskService tasks;
     private final Clock clock;
     private volatile java.util.function.BooleanSupplier permitted = () -> true;
+    private final java.util.concurrent.ThreadPoolExecutor claims = new java.util.concurrent.ThreadPoolExecutor(
+            4, 4, 0, TimeUnit.MILLISECONDS, new java.util.concurrent.ArrayBlockingQueue<>(CLAIM_LIMIT),
+            new NamedThreads("occurrence-claim"));
     private volatile Thread scannerThread;
     private volatile Thread plannerThread;
     private final ScheduledExecutorService scanner = Executors.newScheduledThreadPool(2,
@@ -39,7 +42,7 @@ public final class ScheduleService implements AutoCloseable {
     public void start() {
         // Two recurring jobs only. A slow window refill must not stall already durable work.
         scanner.scheduleWithFixedDelay(this::planSafely, 0, 1, TimeUnit.SECONDS);
-        scanner.scheduleWithFixedDelay(this::scanSafely, 0, 100, TimeUnit.MILLISECONDS);
+        scanner.execute(this::scanSafely);
     }
 
     public void permitWhile(java.util.function.BooleanSupplier permitted) {
@@ -52,14 +55,14 @@ public final class ScheduleService implements AutoCloseable {
             return 0;
         }
         plan();
-        return dispatchDue();
+        return dispatchDue(null);
     }
 
     private void plan() {
         Instant now = clock.instant();
         store.consumeScheduleFeedback(CLAIM_LIMIT);
         Instant horizon = now.plus(LOAD_WINDOW);
-        for (ScheduleData schedule : store.activeSchedules()) {
+        for (ScheduleData schedule : store.activeSchedules(horizon)) {
             Instant nextFireTime = schedule.getNextFireTime();
             if (nextFireTime == null || nextFireTime.isAfter(horizon)) {
                 continue;
@@ -78,14 +81,17 @@ public final class ScheduleService implements AutoCloseable {
         }
     }
 
-    private int dispatchDue() {
+    private int dispatchDue(java.util.concurrent.atomic.AtomicLong wake) {
         if (!permitted.getAsBoolean()) {
             return 0;
         }
         var trace = store.observations().telemetry().experiment();
         long start = trace == null ? 0 : System.nanoTime();
-        int count = store.claimDueOccurrences(clock.instant(), CLAIM_LIMIT, tasks::broadcastTargets,
-                tasks::dispatch).size();
+        Instant now = clock.instant();
+        int count = wake == null
+                ? store.claimDueOccurrences(now, CLAIM_LIMIT, tasks::broadcastTargets, tasks::dispatch).size()
+                : store.claimWindow(now, now.plusMillis(100), CLAIM_LIMIT, tasks::broadcastTargets, tasks::dispatch,
+                        fire -> wake.set(fire.toEpochMilli()), claims).size();
         if (trace != null) {
             trace.emit("scan", start, System.nanoTime() - start, count);
         }
@@ -106,11 +112,21 @@ public final class ScheduleService implements AutoCloseable {
 
     private void scanSafely() {
         scannerThread = Thread.currentThread();
+        var wake = new java.util.concurrent.atomic.AtomicLong();
         try {
-            dispatchDue();
+            dispatchDue(wake);
         } catch (RuntimeException failure) {
             System.getLogger(ScheduleService.class.getName()).log(System.Logger.Level.ERROR,
                     "Schedule scan failed", failure);
+        } finally {
+            long delay = wake.get() == 0 ? 100 : Math.min(100, Math.max(1, wake.get() - clock.millis()));
+            try {
+                scanner.schedule(this::scanSafely, delay, TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.RejectedExecutionException stopped) {
+                if (!scanner.isShutdown()) {
+                    throw stopped;
+                }
+            }
         }
     }
 
@@ -120,6 +136,11 @@ public final class ScheduleService implements AutoCloseable {
             throw new IllegalStateException("Schedule service close must run outside its scanner");
         }
         scanner.shutdownNow();
-        ExecutorShutdown.awaitTermination(scanner, Duration.ofSeconds(15));
+        try {
+            ExecutorShutdown.awaitTermination(scanner, Duration.ofSeconds(15));
+        } finally {
+            claims.shutdown();
+            ExecutorShutdown.awaitTermination(claims, Duration.ofSeconds(15));
+        }
     }
 }

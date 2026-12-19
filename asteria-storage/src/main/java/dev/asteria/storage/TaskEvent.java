@@ -162,6 +162,14 @@ public final class TaskEvent {
         return new TaskEvent(local, observedAt, attempt);
     }
 
+    /** Captures Task and Attempt identity from a single joined recovery snapshot. */
+    static TaskEvent leaseExpired(String jobId, String executionId, long version, TaskAttempt attempt, Instant now) {
+        TaskEvent event = new TaskEvent(Type.LEASE_EXPIRED, attempt.getTaskId(), jobId, executionId,
+                attempt.getAttemptNo(), version, attempt.getWorkerId(), now, null, "Execution lease expired",
+                null, false, null);
+        return new TaskEvent(event, now, attempt, attempt.getFencingToken());
+    }
+
     TaskEvent atDatabaseTime(Instant now) {
         return new TaskEvent(this, now, leaseSnapshot);
     }

@@ -157,8 +157,8 @@ public final class TaskService implements RpcHandler, AutoCloseable {
 
     public void dispatch(RunData run) {
         BucketWriteScope scope = run.getScope();
-        if (!permitted.getAsBoolean() || !store.getBrokerId().equals(run.getBrokerId())
-                || !store.isScopeCurrent(scope)) {
+        // enqueue checks the session and captured grant for each eligible Task.
+        if (scope == null || !store.getBrokerId().equals(run.getBrokerId())) {
             return;
         }
         for (var job : run.getJobs()) {
@@ -244,7 +244,7 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                     "Broker is not active", "BROKER_FENCED"));
         }
         try {
-            RunData run = store.runForTask(identity.getTaskId());
+            var run = store.routeForTask(identity.getTaskId());
             if (run.getScope() == null) {
                 return CompletableFuture.completedFuture(reportAck(identity, ReportDisposition.REJECTED,
                         "Bucket authorization unavailable", "BROKER_FENCED"));
@@ -282,7 +282,9 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                 }
                 if (result.isApplied() && request.getType() != MessageType.TASK_STARTED) {
                     binding.get().finish(identity.getTaskId(), identity.getFencingToken());
-                    dispatch(store.runForTask(identity.getTaskId()));
+                    if (run.isMultiTask() || "RETRY_WAIT".equals(result.getTask().getStatus())) {
+                        dispatch(store.getRun(run.getId()));
+                    }
                 }
                 return CompletableFuture.completedFuture(reportAck(identity,
                         ReportDisposition.valueOf(result.getDisposition().name()), result.getMessage(), result.getRejectionCode()));
@@ -313,7 +315,7 @@ public final class TaskService implements RpcHandler, AutoCloseable {
             return rejectedRenewal(request, "Broker inactive or Worker connection mismatch");
         }
         try {
-            RunData run = store.runForTask(request.getTaskId());
+            var run = store.routeForTask(request.getTaskId());
             try (var processing = activity.begin(run.getBucketId())) {
                 result = store.renewLease(new dev.asteria.storage.LeaseRenewal(request.getTaskId(), request.getJobId(),
                         request.getExecutionId(), request.getAttemptNo(), request.getWorkerId(),
@@ -404,7 +406,7 @@ public final class TaskService implements RpcHandler, AutoCloseable {
     }
 
     private void maintain() {
-        if (!permitted.getAsBoolean()) {
+        if (!permitted.getAsBoolean() || !store.hasMaintenanceWork()) {
             return;
         }
         Instant now = clock.instant();
@@ -445,7 +447,7 @@ public final class TaskService implements RpcHandler, AutoCloseable {
                     cancellation.getExecutionId(), cancellation.getCurrentAttemptNo(),
                     Long.toString(cancellation.getLastFencingToken()), reason);
             try {
-                var pending = activity.begin(store.runForTask(task.getId()).getBucketId());
+                var pending = activity.begin(scope.getBucketId());
                 try {
                     connection.request(MessageType.CANCEL_TASK, command, requestTimeout).whenComplete((reply, failure) -> {
                         try {

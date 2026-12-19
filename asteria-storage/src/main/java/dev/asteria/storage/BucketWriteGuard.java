@@ -38,7 +38,7 @@ public final class BucketWriteGuard {
         Integer current = jdbc.queryForObject("SELECT COUNT(*) FROM ast_buckets WHERE id=? AND owner_broker_id=? "
                         + "AND owner_instance_id=? AND epoch=? AND state IN (" + states + ") AND lease_expire_at_ms>" + NOW,
                 Integer.class, bucketId, scope.getBrokerId(), scope.getInstanceId(), scope.getEpoch());
-        if (!session.isValid() || !authorization.isCurrent(scope) || current == null || current != 1
+        if (!session.isValid() || !authorization.isLocallyCurrent(scope) || current == null || current != 1
                 || !session.getBrokerId().equals(scope.getBrokerId())
                 || !session.getInstanceId().equals(scope.getInstanceId())) {
             throw ownershipException(bucketId);
@@ -47,11 +47,24 @@ public final class BucketWriteGuard {
     }
 
     public void requireSession() {
+        requireMember(false, false);
+    }
+
+    private void requireMember(boolean root, boolean bucketFollows) {
         requireTransaction();
-        if (!session.isValid() || jdbc.query("SELECT id FROM ast_brokers WHERE id=? AND instance_id=? "
-                + "AND status='ONLINE' FOR SHARE", (row, index) -> row.getString(1),
-                session.getBrokerId(), session.getInstanceId()).isEmpty() || !session.isValid()) {
+        if (!session.isValid()) {
             throw new BrokerFencedException("Broker session is no longer current");
+        }
+        List<Boolean> rows = jdbc.query("SELECT drain_requested FROM ast_brokers WHERE id=? AND instance_id=? "
+                + "AND status='ONLINE' FOR SHARE", (row, index) -> row.getBoolean(1),
+                session.getBrokerId(), session.getInstanceId());
+        // For a Bucket write, checkGrant probes the same identity after both lock waits,
+        // before any dependent writes. A standalone member check must probe here.
+        if (rows.isEmpty() || (!bucketFollows && !session.isValid())) {
+            throw new BrokerFencedException("Broker session is no longer current");
+        }
+        if (root && rows.get(0)) {
+            throw new BrokerRetiringException();
         }
     }
 
@@ -64,17 +77,16 @@ public final class BucketWriteGuard {
 
     /** Serializes new root admission against a retirement request on the member row. */
     public void requireRootAdmission() {
-        requireSession();
-        Boolean retiring = jdbc.queryForObject("SELECT drain_requested FROM ast_brokers WHERE id=? AND instance_id=?",
-                Boolean.class, session.getBrokerId(), session.getInstanceId());
-        if (Boolean.TRUE.equals(retiring)) {
-            throw new BrokerRetiringException();
-        }
+        requireMember(true, false);
     }
 
     public void lock(BucketWriteScope scope, boolean activeRequired) {
+        lock(scope, activeRequired, false);
+    }
+
+    void lock(BucketWriteScope scope, boolean activeRequired, boolean root) {
         try {
-            requireSession();
+            requireMember(root, true);
         } catch (BrokerFencedException fenced) {
             rejected(scope);
             throw fenced;
@@ -91,18 +103,13 @@ public final class BucketWriteGuard {
     public void beforeCommit(BucketWriteScope scope, boolean activeRequired) {
         requireTransaction();
         checkLocal(scope);
-        try {
-            finishSession();
-        } catch (BrokerFencedException fenced) {
-            rejected(scope);
-            throw fenced;
-        }
+        // The final grant check always verifies the identity after the database time check.
         checkGrant(scope, activeRequired);
     }
 
     private void checkLocal(BucketWriteScope scope) {
         if (scope == null || !session.getBrokerId().equals(scope.getBrokerId())
-                || !session.getInstanceId().equals(scope.getInstanceId()) || !authorization.isCurrent(scope)) {
+                || !session.getInstanceId().equals(scope.getInstanceId()) || !authorization.isLocallyCurrent(scope)) {
             rejected(scope);
             throw new BrokerFencedException("Bucket grant is no longer current locally");
         }
@@ -113,7 +120,7 @@ public final class BucketWriteGuard {
         Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM ast_buckets WHERE id=? AND owner_broker_id=? "
                 + "AND owner_instance_id=? AND epoch=? AND state IN (" + states + ") AND lease_expire_at_ms>" + NOW,
                 Integer.class, scope.getBucketId(), scope.getBrokerId(), scope.getInstanceId(), scope.getEpoch());
-        if (count == null || count != 1 || !authorization.isCurrent(scope) || !session.isValid()) {
+        if (count == null || count != 1 || !session.isValid() || !authorization.isLocallyCurrent(scope)) {
             rejected(scope);
             throw new BrokerFencedException("Bucket grant expired or changed");
         }

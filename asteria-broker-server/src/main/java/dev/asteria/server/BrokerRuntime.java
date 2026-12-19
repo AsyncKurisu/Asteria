@@ -90,7 +90,8 @@ public final class BrokerRuntime implements SmartLifecycle {
         }
         recovery.permitWhile(this::isReady);
         this.httpAddress = httpAddress;
-        store.permitWhile(this::identityAvailable);
+        // The store probes the session on its own connection at each authorization boundary.
+        store.permitWhile(() -> (starting || running) && !identityLost);
         tasks.permitWhile(this::isReady);
         schedules.permitWhile(this::isReady);
     }

@@ -31,6 +31,12 @@ public interface BucketOwnershipRepository {
     /** Renews a currently valid grant without changing the epoch; expired grants are rejected. */
     BucketOwnershipResult renew(int id, BrokerSession session, long expectedEpoch);
 
+    /** Returns only confirmed ACTIVE renewals. Retry omitted grants individually. */
+    default java.util.Map<Integer, BucketOwnershipResult> renewActive(
+            java.util.List<BucketWriteScope> scopes, BrokerSession session) {
+        return java.util.Map.of();
+    }
+
     /** Claims only the exact expired snapshot, assigning a new session and a higher epoch. */
     BucketOwnershipResult tryClaimExpired(BucketData expected, BrokerSession session);
 

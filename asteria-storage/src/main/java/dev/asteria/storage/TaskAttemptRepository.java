@@ -133,7 +133,7 @@ public final class TaskAttemptRepository {
         }
     }
 
-    private static TaskAttempt map(ResultSet rs) throws SQLException {
+    static TaskAttempt map(ResultSet rs) throws SQLException {
         return new TaskAttempt(rs.getString("id"), rs.getString("task_id"), rs.getInt("attempt_no"),
                 rs.getString("worker_id"), AttemptStatus.valueOf(rs.getString("status")),
                 time(rs, "dispatched_at_ms"), time(rs, "started_at_ms"), time(rs, "finished_at_ms"),
